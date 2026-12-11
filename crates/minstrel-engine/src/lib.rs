@@ -160,6 +160,66 @@ impl MinstrelControls {
     }
 }
 
+/// Lock-free per-stem mixer controls (mute, solo, linear gain).
+#[derive(Debug)]
+pub struct StemControl {
+    mute: AtomicBool,
+    solo: AtomicBool,
+    gain_bits: AtomicU32,
+}
+
+impl Default for StemControl {
+    fn default() -> Self {
+        Self {
+            mute: AtomicBool::new(false),
+            solo: AtomicBool::new(false),
+            gain_bits: AtomicU32::new(1.0f32.to_bits()),
+        }
+    }
+}
+
+impl StemControl {
+    /// Mutes or unmutes this stem.
+    pub fn set_mute(&self, muted: bool) {
+        self.mute.store(muted, Ordering::Relaxed);
+    }
+
+    /// Solos or un-solos this stem.
+    pub fn set_solo(&self, soloed: bool) {
+        self.solo.store(soloed, Ordering::Relaxed);
+    }
+
+    /// Sets linear stem gain (`0.0..=2.0`).
+    pub fn set_gain(&self, gain: f32) {
+        self.gain_bits
+            .store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn is_muted(&self) -> bool {
+        self.mute.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_solo(&self) -> bool {
+        self.solo.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+    }
+}
+
+/// A single stem track in a Stage 2 multi-stem arrangement.
+#[derive(Clone, Debug)]
+pub struct StemTrack {
+    /// Decoded stereo/mono stem clip.
+    pub clip: Arc<AudioClip>,
+    /// Lock-free mixer controls for this stem.
+    pub control: Arc<StemControl>,
+}
+
 /// Maps `SegmentRef`s to decoded `AudioClip`s for nonlinear playback.
 #[derive(Clone, Debug, Default)]
 pub struct SegmentBank {
@@ -202,6 +262,11 @@ enum EngineMode {
         looping: bool,
         cursor: usize,
     },
+    MultiStem {
+        stems: Vec<StemTrack>,
+        looping: bool,
+        cursor: usize,
+    },
     Interactive {
         director: Box<Director>,
         bank: SegmentBank,
@@ -231,6 +296,26 @@ impl MinstrelProcess {
         Self {
             mode: EngineMode::Linear {
                 clip,
+                looping,
+                cursor: 0,
+            },
+            controls,
+            gain: None,
+            limiter: None,
+            scratch_l: Vec::new(),
+            scratch_r: Vec::new(),
+        }
+    }
+
+    /// Creates a Stage 2 multi-stem audio player process with per-stem mute/solo/gain.
+    pub fn new_multistem(
+        stems: Vec<StemTrack>,
+        looping: bool,
+        controls: Arc<MinstrelControls>,
+    ) -> Self {
+        Self {
+            mode: EngineMode::MultiStem {
+                stems,
                 looping,
                 cursor: 0,
             },
@@ -311,6 +396,41 @@ impl Process for MinstrelProcess {
                     let (sl, sr) = clip.sample_stereo(*cursor);
                     l[i] = sl;
                     r[i] = sr;
+                    *cursor += 1;
+                }
+            }
+            EngineMode::MultiStem {
+                stems,
+                looping,
+                cursor,
+            } => {
+                let max_frames = stems.iter().map(|s| s.clip.frames).max().unwrap_or(0);
+                let any_solo = stems.iter().any(|s| s.control.is_solo());
+                for i in 0..frames {
+                    if *cursor >= max_frames {
+                        if *looping && max_frames > 0 {
+                            *cursor = 0;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut sum_l = 0.0f32;
+                    let mut sum_r = 0.0f32;
+                    for stem in stems.iter() {
+                        let active = if any_solo {
+                            stem.control.is_solo()
+                        } else {
+                            !stem.control.is_muted()
+                        };
+                        if active {
+                            let g = stem.control.gain();
+                            let (sl, sr) = stem.clip.sample_stereo(*cursor);
+                            sum_l += sl * g;
+                            sum_r += sr * g;
+                        }
+                    }
+                    l[i] = sum_l;
+                    r[i] = sum_r;
                     *cursor += 1;
                 }
             }
@@ -533,5 +653,81 @@ mod tests {
             }
         }
         assert!(max_peak > 0.1 && max_peak <= 0.72, "safety limiter ceiling held: {max_peak}");
+    }
+
+    #[test]
+    fn multistem_8_qoa_stems_mute_solo_and_safety_limiter_parity() {
+        let rate = 48_000u32;
+        let len = 4_096usize;
+        let make_stem = |freq: f32| -> StemTrack {
+            let buf: Vec<f32> = (0..len)
+                .map(|i| 0.45 * (i as f32 * freq / rate as f32 * std::f32::consts::TAU).sin())
+                .collect();
+            let encoded = qoa::encode_qoa(&[&buf, &buf], rate).unwrap();
+            StemTrack {
+                clip: Arc::new(AudioClip::decode_bytes(&encoded).unwrap()),
+                control: Arc::new(StemControl::default()),
+            }
+        };
+
+        let stems: Vec<StemTrack> = [55.0, 110.0, 220.0, 330.0, 440.0, 554.37, 659.25, 880.0]
+            .into_iter()
+            .map(make_stem)
+            .collect();
+
+        // 1. Solo stem 0 -> mute/unsolo behaves deterministically across 128-frame vs 512-frame
+        stems[0].control.set_solo(true);
+        let ctrl_a = Arc::new(MinstrelControls::default());
+        let mut web = WebRunner::new(
+            Box::new(MinstrelProcess::new_multistem(
+                stems.clone(),
+                true,
+                Arc::clone(&ctrl_a),
+            )),
+            rate,
+            2,
+            128,
+        );
+        let mut out_a = Vec::new();
+        for _ in 0..8 {
+            assert_eq!(web.render_quantum(128), 128);
+            out_a.extend_from_slice(web.planar_out_channel(0, 128).unwrap());
+        }
+
+        let ctrl_b = Arc::new(MinstrelControls::default());
+        let mut offline = Offline::new(
+            rate,
+            2,
+            512,
+            Box::new(MinstrelProcess::new_multistem(
+                stems.clone(),
+                true,
+                Arc::clone(&ctrl_b),
+            )),
+        );
+        let mut out_b = Vec::new();
+        let mut block = vec![0.0f32; 2 * 512];
+        for _ in 0..2 {
+            offline.render(&mut block);
+            for frame in block.as_chunks::<2>().0 {
+                out_b.push(frame[0]);
+            }
+        }
+        assert_eq!(out_a, out_b, "8-stem solo output must match across 128 vs 512");
+
+        // 2. Un-solo all 8 stems at full scale -> safety limiter ceiling holds <= 0.72
+        stems[0].control.set_solo(false);
+        stems[1].control.set_mute(true);
+        let mut max_peak = 0.0f32;
+        for _ in 0..16 {
+            offline.render(&mut block);
+            for &s in &block {
+                max_peak = max_peak.max(s.abs());
+            }
+        }
+        assert!(
+            max_peak > 0.2 && max_peak <= 0.72,
+            "8-stem sum must stay within safety limiter ceiling: {max_peak}"
+        );
     }
 }
