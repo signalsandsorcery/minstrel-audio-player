@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/minstrel-engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/signalsandsorcery/minstrel-audio-player"
+publish = false

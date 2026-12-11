@@ -1,0 +1,17 @@
+[package]
+name = "minstrel-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Headless 6-platform audio player engine built on Signals & Sorcery Rust components (Simple -> Multi-Stem -> Nonlinear Interactive)."
+
+[dependencies]
+aethergate = { path = "../../../aethergate-audio-platform/crates/aethergate" }
+aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }
+cantrips = { path = "../../../cantrips-audio-dsp/crates/cantrips" }
+orrery-time = { git = "https://github.com/signalsandsorcery/orrery-musical-time.git", rev = "bcb4a387671c3c01b27d247794dd94d3bcda75eb" }
+scriptorium-codec = { path = "../../../scriptorium-audio-media/crates/scriptorium-codec" }
+wayfinder = { path = "../../../wayfinder-interactive-music/crates/wayfinder" }
