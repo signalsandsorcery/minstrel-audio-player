@@ -78,6 +78,7 @@
       }
       if (ctx.state === 'suspended') await ctx.resume();
       paused = false;
+      pauseBtn.textContent = 'Pause';
       node.port.postMessage({ type: 'pause', paused: false });
       silent.play().catch(() => {});
     };
