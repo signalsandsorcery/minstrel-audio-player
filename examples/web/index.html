@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Minstrel — Signals &amp; Sorcery Web Player</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #14151b; color: #eceef4; max-width: 540px; margin: 2.5rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.3rem; margin-bottom: .25rem; }
+    p.sub { color: #9aa0b2; margin-top: 0; font-size: .9rem; }
+    .row { display: flex; gap: .6rem; margin: 1rem 0; flex-wrap: wrap; }
+    button { background: #262938; color: #eceef4; border: 1px solid #3c4257; padding: .6rem 1rem; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    button.active { background: #6b5cff; border-color: #8c80ff; }
+    .meter-wrap { background: #1e202c; border-radius: 6px; padding: .75rem; margin-top: 1rem; }
+    .bar-bg { height: 12px; background: #0d0e13; border-radius: 4px; overflow: hidden; margin-top: .4rem; }
+    .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #4cd964, #ffcc00, #ff3b30); transition: width 40ms linear; }
+    label { display: flex; justify-content: space-between; font-size: .85rem; color: #b5bbcc; }
+  </style>
+</head>
+<body>
+  <h1>Minstrel Web Player (WASM + AudioWorklet)</h1>
+  <p class="sub">Wayfinder 3-Theme Bar-Quantized Transitions · QOA · Cantrips · Aethergate</p>
+
+  <!-- Silent HTML5 anchor for mobile MediaSession background survival -->
+  <audio id="silent-anchor" loop preload="auto"
+    src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA="></audio>
+
+  <div class="row">
+    <button id="play-btn">Start / Play</button>
+    <button id="pause-btn" disabled>Pause</button>
+  </div>
+
+  <div class="row">
+    <button class="theme-btn active" data-id="1" disabled>Theme A (Cm)</button>
+    <button class="theme-btn" data-id="2" disabled>Theme B (Ab)</button>
+    <button class="theme-btn" data-id="3" disabled>Theme C (G7)</button>
+  </div>
+
+  <div class="meter-wrap">
+    <label><span>Master Gain (<span id="gain-val">0.0</span> dB)</span></label>
+    <input id="gain" type="range" min="-36" max="6" step="0.5" value="0" style="width:100%" />
+    <label style="margin-top:.75rem"><span>Output Peak</span><span id="peak-txt">-inf dBFS</span></label>
+    <div class="bar-bg"><div id="peak-bar" class="bar-fill"></div></div>
+  </div>
+
+  <script>
+    let ctx, node, paused = false;
+    const playBtn = document.getElementById('play-btn');
+    const pauseBtn = document.getElementById('pause-btn');
+    const themeBtns = [...document.querySelectorAll('.theme-btn')];
+    const silent = document.getElementById('silent-anchor');
+
+    playBtn.onclick = async () => {
+      if (!ctx) {
+        const wasm = await (await fetch('./minstrel_web.wasm')).arrayBuffer();
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        await ctx.audioWorklet.addModule('./worklet.js');
+        node = new AudioWorkletNode(ctx, 'minstrel', {
+          outputChannelCount: [2],
+          processorOptions: { wasm },
+        });
+        node.connect(ctx.destination);
+        node.port.onmessage = ({ data }) => {
+          if (data.type === 'meters') {
+            const db = data.peak > 1e-6 ? 20 * Math.log10(data.peak) : -100;
+            document.getElementById('peak-txt').textContent = db > -99 ? `${db.toFixed(1)} dBFS` : '-inf dBFS';
+            document.getElementById('peak-bar').style.width = `${Math.max(0, Math.min(100, (db + 48) / 48 * 100))}%`;
+          }
+        };
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: '3-Theme Interactive QOA Demo',
+            artist: 'Signals & Sorcery (Minstrel)',
+          });
+        }
+        pauseBtn.disabled = false;
+        themeBtns.forEach(b => b.disabled = false);
+      }
+      if (ctx.state === 'suspended') await ctx.resume();
+      paused = false;
+      node.port.postMessage({ type: 'pause', paused: false });
+      silent.play().catch(() => {});
+    };
+
+    pauseBtn.onclick = () => {
+      if (!node) return;
+      paused = !paused;
+      node.port.postMessage({ type: 'pause', paused });
+      pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    };
+
+    themeBtns.forEach(btn => {
+      btn.onclick = () => {
+        if (!node) return;
+        themeBtns.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        node.port.postMessage({ type: 'theme', id: Number(btn.dataset.id) });
+      };
+    });
+
+    document.getElementById('gain').oninput = (e) => {
+      const db = Number(e.target.value);
+      document.getElementById('gain-val').textContent = db.toFixed(1);
+      if (node) node.port.postMessage({ type: 'gain', db });
+    };
+  </script>
+</body>
+</html>
