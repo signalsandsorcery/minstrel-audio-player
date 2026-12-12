@@ -13,5 +13,6 @@ aethergate = { path = "../../../aethergate-audio-platform/crates/aethergate" }
 aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }
 cantrips = { path = "../../../cantrips-audio-dsp/crates/cantrips" }
 orrery-time = { git = "https://github.com/signalsandsorcery/orrery-musical-time.git", rev = "bcb4a387671c3c01b27d247794dd94d3bcda75eb" }
+procession = { path = "../../../procession-timeline-engine/crates/procession" }
 scriptorium-codec = { path = "../../../scriptorium-audio-media/crates/scriptorium-codec" }
 wayfinder = { path = "../../../wayfinder-interactive-music/crates/wayfinder" }

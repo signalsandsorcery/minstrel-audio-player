@@ -16,6 +16,7 @@ use aethergate::{Granted, Io, Process};
 use cantrips::gain::{Gain, GainConfig};
 use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
+use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
 use wayfinder::{BridgeId, Director, DirectorAction, SegmentRef, ThemeId, TransitionGraph};
 
@@ -246,6 +247,34 @@ impl SegmentBank {
     }
 }
 
+/// Maps `Procession` regions and lanes to decoded `AudioClip`s and `StemControl`s for timeline arrangement playback.
+#[derive(Clone, Debug, Default)]
+pub struct ArrangementBank {
+    regions: BTreeMap<RegionId, Arc<AudioClip>>,
+    lanes: BTreeMap<LaneId, Arc<StemControl>>,
+}
+
+impl ArrangementBank {
+    /// Registers an audio clip for a `Procession` region ID.
+    pub fn insert_region(&mut self, id: RegionId, clip: Arc<AudioClip>) {
+        self.regions.insert(id, clip);
+    }
+
+    /// Registers mixer controls for a `Procession` lane ID.
+    pub fn insert_lane(&mut self, id: LaneId, control: Arc<StemControl>) {
+        self.lanes.insert(id, control);
+    }
+}
+
+#[derive(Clone)]
+struct ActiveArrangementRegion {
+    lane: LaneId,
+    region: RegionId,
+    clip: Arc<AudioClip>,
+    control: Option<Arc<StemControl>>,
+    source_pos: usize,
+}
+
 #[derive(Clone)]
 struct ActiveVoice {
     segment: SegmentRef,
@@ -272,6 +301,13 @@ enum EngineMode {
         bank: SegmentBank,
         voices: Vec<ActiveVoice>,
         actions: Vec<DirectorAction>,
+        frame_cursor: u64,
+    },
+    Arrangement {
+        player: Box<ProcessionPlayer>,
+        bank: ArrangementBank,
+        active: Vec<ActiveArrangementRegion>,
+        block_events: Vec<(u32, ProcessionBody)>,
         frame_cursor: u64,
     },
 }
@@ -340,6 +376,28 @@ impl MinstrelProcess {
                 bank,
                 voices: Vec::with_capacity(16),
                 actions: Vec::with_capacity(32),
+                frame_cursor: 0,
+            },
+            controls,
+            gain: None,
+            limiter: None,
+            scratch_l: Vec::new(),
+            scratch_r: Vec::new(),
+        }
+    }
+
+    /// Creates a `Procession` timeline arrangement player process.
+    pub fn new_arrangement(
+        player: ProcessionPlayer,
+        bank: ArrangementBank,
+        controls: Arc<MinstrelControls>,
+    ) -> Self {
+        Self {
+            mode: EngineMode::Arrangement {
+                player: Box::new(player),
+                bank,
+                active: Vec::with_capacity(64),
+                block_events: Vec::with_capacity(128),
                 frame_cursor: 0,
             },
             controls,
@@ -515,6 +573,86 @@ impl Process for MinstrelProcess {
                     None => true,
                 });
                 *frame_cursor = block_end;
+            }
+            EngineMode::Arrangement {
+                player,
+                bank,
+                active,
+                block_events,
+                frame_cursor,
+            } => {
+                block_events.clear();
+                player.render(*frame_cursor, frames as u32, &mut |offset, ev| {
+                    block_events.push((offset, ev.body));
+                });
+
+                let mut ev_idx = 0usize;
+                let any_solo = bank.lanes.values().any(|c| c.is_solo());
+                for i in 0..frames {
+                    let sample_off = i as u32;
+                    while ev_idx < block_events.len() && block_events[ev_idx].0 <= sample_off {
+                        match block_events[ev_idx].1 {
+                            ProcessionBody::RegionStart {
+                                lane,
+                                region,
+                                source: SourcePos::Frame(sf),
+                                ..
+                            } => {
+                                if let Some(clip) = bank.regions.get(&region) {
+                                    active.retain(|r| !(r.lane == lane && r.region == region));
+                                    active.push(ActiveArrangementRegion {
+                                        lane,
+                                        region,
+                                        clip: Arc::clone(clip),
+                                        control: bank.lanes.get(&lane).cloned(),
+                                        source_pos: sf.whole as usize,
+                                    });
+                                }
+                            }
+                            ProcessionBody::LoopWrap {
+                                lane,
+                                region,
+                                source: SourcePos::Frame(sf),
+                            } => {
+                                for r in active.iter_mut() {
+                                    if r.lane == lane && r.region == region {
+                                        r.source_pos = sf.whole as usize;
+                                    }
+                                }
+                            }
+                            ProcessionBody::RegionStop { lane, region, .. } => {
+                                active.retain(|r| !(r.lane == lane && r.region == region));
+                            }
+                            _ => {}
+                        }
+                        ev_idx += 1;
+                    }
+
+                    let mut sum_l = 0.0f32;
+                    let mut sum_r = 0.0f32;
+                    for r in active.iter_mut() {
+                        let (active_lane, g) = match &r.control {
+                            Some(ctrl) => {
+                                let enabled = if any_solo {
+                                    ctrl.is_solo()
+                                } else {
+                                    !ctrl.is_muted()
+                                };
+                                (enabled, ctrl.gain())
+                            }
+                            None => (!any_solo, 1.0),
+                        };
+                        if active_lane {
+                            let (sl, sr) = r.clip.sample_stereo(r.source_pos);
+                            sum_l += sl * g;
+                            sum_r += sr * g;
+                        }
+                        r.source_pos += 1;
+                    }
+                    l[i] = sum_l;
+                    r[i] = sum_r;
+                }
+                *frame_cursor += frames as u64;
             }
         }
 
@@ -728,6 +866,190 @@ mod tests {
         assert!(
             max_peak > 0.2 && max_peak <= 0.72,
             "8-stem sum must stay within safety limiter ceiling: {max_peak}"
+        );
+    }
+
+    #[test]
+    fn procession_timeline_arrangement_export_and_parity() {
+        use procession::{
+            AudioId, AudioSource, Caps, Config as ProcConfig, Lane, LaneKind, Plan, PlayerCaps,
+            Region, Sequencer, Source, TestMap, Timeline, Window, PPQ as PROC_PPQ,
+        };
+
+        let rate = 48_000u32;
+        let encode_tone = |freq: f32, len: usize| -> Arc<AudioClip> {
+            let buf: Vec<f32> = (0..len)
+                .map(|i| 0.45 * (i as f32 * freq / rate as f32 * std::f32::consts::TAU).sin())
+                .collect();
+            let encoded = qoa::encode_qoa(&[&buf, &buf], rate).unwrap();
+            Arc::new(AudioClip::decode_bytes(&encoded).unwrap())
+        };
+
+        // 1 bar at 120 bpm / 48 kHz = 96_000 frames.
+        // Lane 1 plays a 96_000-frame clip across the full bar (0..4*PPQ).
+        // Lane 2 enters at beat 3 (2*PPQ..4*PPQ = frames 48_000..96_000) with a 24_000-frame clip looped.
+        let clip1 = encode_tone(220.0, 96_000);
+        let clip2 = encode_tone(440.0, 24_000);
+
+        let lane1 = LaneId(1);
+        let lane2 = LaneId(2);
+        let reg1 = RegionId(1);
+        let reg2 = RegionId(2);
+        let aud1 = AudioId(1);
+        let aud2 = AudioId(2);
+
+        let timeline = Timeline {
+            lanes: vec![
+                Lane::new(lane1, LaneKind::Audio).with_region(Region::new(
+                    reg1,
+                    0,
+                    4 * PROC_PPQ,
+                    Source::Audio {
+                        id: aud1,
+                        window: Window::at(0),
+                    },
+                )),
+                Lane::new(lane2, LaneKind::Audio).with_region(Region::new(
+                    reg2,
+                    2 * PROC_PPQ,
+                    2 * PROC_PPQ,
+                    Source::Audio {
+                        id: aud2,
+                        window: Window::looped(0, 0, 24_000),
+                    },
+                )),
+            ],
+            sources: vec![
+                AudioSource {
+                    id: aud1,
+                    frames: 96_000,
+                    sample_rate: rate,
+                },
+                AudioSource {
+                    id: aud2,
+                    frames: 24_000,
+                    sample_rate: rate,
+                },
+            ],
+            ..Timeline::default()
+        };
+
+        let proc_cfg = ProcConfig::defaults(rate, 512, Caps::fitting(&timeline));
+        let map = Arc::new(TestMap::new(rate, 120_000));
+        let mut seq = Sequencer::new(proc_cfg, map).unwrap();
+        seq.set_timeline(&timeline, 0).unwrap();
+        seq.play(0).unwrap();
+
+        let p_caps = PlayerCaps {
+            queued_events: 256,
+            held_notes: 16,
+            lanes: 4,
+        };
+        let mut player_a = ProcessionPlayer::new(p_caps);
+        let mut player_b = ProcessionPlayer::new(p_caps);
+        let mut player_muted = ProcessionPlayer::new(p_caps);
+
+        let mut plan = Plan::with_capacity(256);
+        loop {
+            plan.clear();
+            let compiled = seq.compile(96_000, &mut plan).unwrap();
+            for &ev in plan.events() {
+                player_a.push(ev).unwrap();
+                player_b.push(ev).unwrap();
+                player_muted.push(ev).unwrap();
+            }
+            if compiled.complete {
+                break;
+            }
+        }
+
+        let make_bank = |mute_lane1: bool| {
+            let mut bank = ArrangementBank::default();
+            bank.insert_region(reg1, Arc::clone(&clip1));
+            bank.insert_region(reg2, Arc::clone(&clip2));
+            let c1 = Arc::new(StemControl::default());
+            c1.set_mute(mute_lane1);
+            bank.insert_lane(lane1, c1);
+            bank.insert_lane(lane2, Arc::new(StemControl::default()));
+            bank
+        };
+
+        // 1. Export via Offline (512-frame blocks) vs WebRunner (128-frame quantums) -> bit-identical parity
+        let total_frames = 96_000usize;
+        let mut offline = Offline::new(
+            rate,
+            2,
+            512,
+            Box::new(MinstrelProcess::new_arrangement(
+                player_a,
+                make_bank(false),
+                Arc::new(MinstrelControls::default()),
+            )),
+        );
+        let mut export_offline = Vec::with_capacity(total_frames);
+        let mut block = vec![0.0f32; 2 * 512];
+        for _ in 0..(total_frames / 512) {
+            offline.render(&mut block);
+            for frame in block.as_chunks::<2>().0 {
+                export_offline.push(frame[0]);
+            }
+        }
+
+        let mut web = WebRunner::new(
+            Box::new(MinstrelProcess::new_arrangement(
+                player_b,
+                make_bank(false),
+                Arc::new(MinstrelControls::default()),
+            )),
+            rate,
+            2,
+            128,
+        );
+        let mut export_web = Vec::with_capacity(total_frames);
+        for _ in 0..(total_frames / 128) {
+            assert_eq!(web.render_quantum(128), 128);
+            export_web.extend_from_slice(web.planar_out_channel(0, 128).unwrap());
+        }
+
+        let rendered = export_offline.len().min(export_web.len());
+        assert_eq!(
+            export_offline[..rendered],
+            export_web[..rendered],
+            "Procession arrangement export must match between Offline (512) and WebRunner (128)"
+        );
+        let max_peak = export_offline
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_peak > 0.2 && max_peak <= 0.72,
+            "arrangement export must stay within safety limiter ceiling: {max_peak}"
+        );
+
+        // 2. Mute Lane 1 -> first half (frames 0..48_000) must be silent; beat 3..4 (48_000..rendered) non-silent
+        let mut offline_muted = Offline::new(
+            rate,
+            2,
+            512,
+            Box::new(MinstrelProcess::new_arrangement(
+                player_muted,
+                make_bank(true),
+                Arc::new(MinstrelControls::default()),
+            )),
+        );
+        let mut muted_out = Vec::with_capacity(rendered);
+        for _ in 0..(rendered / 512) {
+            offline_muted.render(&mut block);
+            for frame in block.as_chunks::<2>().0 {
+                muted_out.push(frame[0]);
+            }
+        }
+        assert!(
+            muted_out[..47_000].iter().all(|&s| s == 0.0),
+            "muted Lane 1 must produce exact silence before Lane 2 enters at frame 48_000"
+        );
+        assert!(
+            muted_out[48_500..rendered].iter().any(|&s| s.abs() > 0.1),
+            "Lane 2 looped region must sound from beat 3 to bar end"
         );
     }
 }
