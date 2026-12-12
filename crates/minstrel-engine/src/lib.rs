@@ -16,9 +16,14 @@ use aethergate::{Granted, Io, Process};
 use cantrips::gain::{Gain, GainConfig};
 use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
+use orrery_time::{Grid, MeterChange, TempoChange, TempoMap};
 use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
+use sas_interactive_contract::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
-use wayfinder::{BridgeId, Director, DirectorAction, SegmentRef, ThemeId, TransitionGraph};
+use wayfinder::{
+    BridgeId, BridgeSpec, Director, DirectorAction, SegmentRef, SyncRule, ThemeId, ThemeSpec,
+    TransitionEdge, TransitionGraph, TransitionKind,
+};
 
 /// Errors returned when loading audio or configuring Minstrel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +33,8 @@ pub enum PlayerError {
     Decode(String),
     /// Audio clip has zero frames or zero channels.
     EmptyAudio,
+    /// Invalid `.sasplay` interactive manifest or transition graph.
+    Contract(String),
 }
 
 impl fmt::Display for PlayerError {
@@ -35,6 +42,7 @@ impl fmt::Display for PlayerError {
         match self {
             PlayerError::Decode(msg) => write!(f, "audio decode error: {msg}"),
             PlayerError::EmptyAudio => write!(f, "audio clip has no frames or channels"),
+            PlayerError::Contract(msg) => write!(f, "interactive contract error: {msg}"),
         }
     }
 }
@@ -407,6 +415,149 @@ impl MinstrelProcess {
             scratch_r: Vec::new(),
         }
     }
+
+    /// Parses and validates a `.sasplay` v1 JSON manifest, loads its assets via `load_asset`,
+    /// and constructs an interactive [`MinstrelProcess`] ready for playback or offline export.
+    pub fn from_sasplay_manifest(
+        manifest_json: &str,
+        rate: u32,
+        seed: u64,
+        controls: Arc<MinstrelControls>,
+        mut load_asset: impl FnMut(&str) -> Result<Arc<AudioClip>, PlayerError>,
+    ) -> Result<SasplayBundle, PlayerError> {
+        let manifest = SasplayManifest::parse_and_validate(manifest_json)
+            .map_err(|e| PlayerError::Contract(e.to_string()))?;
+
+        let mut theme_ids = BTreeMap::new();
+        for (idx, name) in manifest.themes.keys().enumerate() {
+            theme_ids.insert(name.clone(), ThemeId((idx + 1) as u32));
+        }
+        let initial_id = *theme_ids
+            .get(&manifest.initial_theme)
+            .ok_or_else(|| PlayerError::Contract("missing initial theme".into()))?;
+
+        let mut bank = SegmentBank::default();
+        let mut theme_specs = Vec::with_capacity(manifest.themes.len());
+        let mut theme_maps = BTreeMap::new();
+
+        for (name, spec) in &manifest.themes {
+            let id = theme_ids[name];
+            let millibpm = (spec.bpm * 1000.0).round().max(1.0) as u32;
+            let map = Arc::new(
+                TempoMap::new(
+                    rate,
+                    &[TempoChange::new(0, millibpm)],
+                    &[MeterChange::new(
+                        0,
+                        spec.meter.numerator as u16,
+                        spec.meter.denominator as u16,
+                    )],
+                )
+                .map_err(|e| PlayerError::Contract(format!("tempo map for '{name}': {e}")))?,
+            );
+            theme_maps.insert(id, Arc::clone(&map));
+
+            let mut loaded_stems = Vec::with_capacity(spec.stems.len());
+            for stem in &spec.stems {
+                loaded_stems.push(load_asset(&stem.uri)?);
+            }
+            let combined = mix_theme_stems(rate, &loaded_stems)?;
+            bank.insert_theme(id, combined);
+
+            theme_specs.push(ThemeSpec {
+                id,
+                tempo_map: map,
+                length_ticks: spec.length_ticks as i64,
+                exit_cues: spec.exit_cues.iter().map(|&t| t as i64).collect(),
+                post_exit_tail_frames: spec.post_exit_tail_frames,
+                default_sync: map_sync_mode(spec.default_sync),
+                autonomous: None,
+            });
+        }
+
+        let mut bridge_specs = Vec::new();
+        let mut edges = Vec::with_capacity(manifest.transitions.len());
+        let mut next_bridge_id = 1u32;
+
+        for edge in &manifest.transitions {
+            let from = theme_ids[&edge.from];
+            let to = theme_ids[&edge.to];
+            let kind = match edge.kind {
+                TransitionKindSpec::Bridge => {
+                    let uri = edge
+                        .bridge_uri
+                        .as_deref()
+                        .ok_or_else(|| PlayerError::Contract("missing bridgeUri".into()))?;
+                    let bid = BridgeId(next_bridge_id);
+                    next_bridge_id += 1;
+                    bank.insert_bridge(bid, load_asset(uri)?);
+                    bridge_specs.push(BridgeSpec {
+                        id: bid,
+                        tempo_map: Arc::clone(&theme_maps[&from]),
+                        length_ticks: edge.length_ticks.unwrap_or(1) as i64,
+                        pre_entry_ticks: edge.pre_entry_ticks as i64,
+                        post_exit_tail_frames: 0,
+                    });
+                    TransitionKind::Bridge(bid)
+                }
+                TransitionKindSpec::Crossfade => TransitionKind::Crossfade {
+                    crossfade_frames: edge.crossfade_frames,
+                },
+            };
+            edges.push(TransitionEdge {
+                from,
+                to,
+                sync: edge.sync.map(map_sync_mode),
+                kind,
+            });
+        }
+
+        let graph = TransitionGraph::new(initial_id, theme_specs, bridge_specs, edges, vec![])
+            .map_err(|e| PlayerError::Contract(format!("transition graph: {e:?}")))?;
+
+        Ok(SasplayBundle {
+            process: Self::new_interactive(graph, bank, seed, controls),
+            theme_ids,
+        })
+    }
+}
+
+/// Loaded `.sasplay` interactive bundle with resolved [`ThemeId`]s for triggering transitions.
+pub struct SasplayBundle {
+    /// Interactive audio process ready for [`aethergate`] or [`aethergate_web`].
+    pub process: MinstrelProcess,
+    /// Mapping from manifest theme keys to numeric [`ThemeId`]s.
+    pub theme_ids: BTreeMap<String, ThemeId>,
+}
+
+fn map_sync_mode(mode: SyncMode) -> SyncRule {
+    match mode {
+        SyncMode::Immediate => SyncRule::Immediate,
+        SyncMode::Beat => SyncRule::Grid(Grid::Beat),
+        SyncMode::Bar => SyncRule::Grid(Grid::Bar),
+        SyncMode::ThemeEnd => SyncRule::ThemeEnd,
+        SyncMode::NextCue => SyncRule::NextCue,
+    }
+}
+
+fn mix_theme_stems(rate: u32, stems: &[Arc<AudioClip>]) -> Result<Arc<AudioClip>, PlayerError> {
+    if stems.len() == 1 {
+        return Ok(Arc::clone(&stems[0]));
+    }
+    let frames = stems.iter().map(|s| s.frames).max().unwrap_or(0);
+    if frames == 0 {
+        return Err(PlayerError::EmptyAudio);
+    }
+    let mut left = vec![0.0f32; frames];
+    let mut right = vec![0.0f32; frames];
+    for stem in stems {
+        for i in 0..stem.frames {
+            let (sl, sr) = stem.sample_stereo(i);
+            left[i] += sl;
+            right[i] += sr;
+        }
+    }
+    Ok(Arc::new(AudioClip::from_planar(rate, vec![left, right])?))
 }
 
 impl Process for MinstrelProcess {
@@ -1050,6 +1201,100 @@ mod tests {
         assert!(
             muted_out[48_500..rendered].iter().any(|&s| s.abs() > 0.1),
             "Lane 2 looped region must sound from beat 3 to bar end"
+        );
+    }
+
+    #[test]
+    fn sasplay_manifest_loads_and_renders_interactive_bundle() {
+        let rate = 48_000u32;
+        let encode_tone = |freq: f32, len: usize| -> Arc<AudioClip> {
+            let buf: Vec<f32> = (0..len)
+                .map(|i| 0.3 * (i as f32 * freq / rate as f32 * std::f32::consts::TAU).sin())
+                .collect();
+            let encoded = qoa::encode_qoa(&[&buf, &buf], rate).unwrap();
+            Arc::new(AudioClip::decode_bytes(&encoded).unwrap())
+        };
+
+        let explore_drums = encode_tone(110.0, 96_000);
+        let explore_pad = encode_tone(220.0, 96_000);
+        let boss_lead = encode_tone(330.0, 96_000);
+        let bridge_hit = encode_tone(440.0, 48_000);
+
+        let manifest_json = format!(
+            r#"{{
+                "contractVersion": "0.1.0-draft",
+                "title": "Sasplay Interactive Test",
+                "initialTheme": "explore",
+                "containerLayout": "loose-files",
+                "themes": {{
+                    "explore": {{
+                        "bpm": 120.0,
+                        "meter": {{ "numerator": 4, "denominator": 4 }},
+                        "lengthTicks": {},
+                        "postExitTailFrames": 4800,
+                        "defaultSync": "bar",
+                        "stems": [
+                            {{ "id": "drums", "role": "drums", "uri": "explore/drums.qoa", "codec": "qoa" }},
+                            {{ "id": "pad", "role": "pad", "uri": "explore/pad.qoa", "codec": "qoa" }}
+                        ]
+                    }},
+                    "boss": {{
+                        "bpm": 120.0,
+                        "meter": {{ "numerator": 4, "denominator": 4 }},
+                        "lengthTicks": {},
+                        "postExitTailFrames": 4800,
+                        "defaultSync": "bar",
+                        "stems": [
+                            {{ "id": "lead", "role": "lead", "uri": "boss/lead.qoa", "codec": "qoa" }}
+                        ]
+                    }}
+                }},
+                "transitions": [
+                    {{
+                        "from": "explore",
+                        "to": "boss",
+                        "kind": "bridge",
+                        "bridgeUri": "bridges/to_boss.qoa",
+                        "lengthTicks": {}
+                    }}
+                ]
+            }}"#,
+            4 * PPQ,
+            4 * PPQ,
+            2 * PPQ,
+        );
+
+        let controls = Arc::new(MinstrelControls::default());
+        let bundle = MinstrelProcess::from_sasplay_manifest(
+            &manifest_json,
+            rate,
+            42,
+            Arc::clone(&controls),
+            |uri| match uri {
+                "explore/drums.qoa" => Ok(Arc::clone(&explore_drums)),
+                "explore/pad.qoa" => Ok(Arc::clone(&explore_pad)),
+                "boss/lead.qoa" => Ok(Arc::clone(&boss_lead)),
+                "bridges/to_boss.qoa" => Ok(Arc::clone(&bridge_hit)),
+                other => Err(PlayerError::Decode(format!("unknown asset {other}"))),
+            },
+        )
+        .expect("valid .sasplay manifest");
+
+        let boss_id = bundle.theme_ids["boss"];
+        let mut offline = Offline::new(rate, 2, 512, Box::new(bundle.process));
+        controls.request_theme(boss_id);
+
+        let mut block = vec![0.0f32; 2 * 512];
+        let mut max_peak = 0.0f32;
+        for _ in 0..(3 * rate / 512) {
+            offline.render(&mut block);
+            for &s in &block {
+                max_peak = max_peak.max(s.abs());
+            }
+        }
+        assert!(
+            max_peak > 0.1 && max_peak <= 0.72,
+            "sasplay interactive bundle must render within safety limiter ceiling: {max_peak}"
         );
     }
 }
