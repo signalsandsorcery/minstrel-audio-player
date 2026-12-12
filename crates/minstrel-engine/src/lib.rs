@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use aethergate::{Granted, Io, Process};
+use cantrips::biquad::{Biquad, BiquadConfig};
+use cantrips::delay::{DelayConfig, StereoDelay};
 use cantrips::gain::{Gain, GainConfig};
 use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
@@ -320,10 +322,23 @@ enum EngineMode {
     },
 }
 
+/// Optional master FX chain (`Cantrips` `Biquad` EQ/filter + `StereoDelay`) applied before the master limiter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MasterFxConfig {
+    /// Optional stereo-linked parametric EQ/filter applied per channel.
+    pub biquad: Option<BiquadConfig>,
+    /// Optional stereo feedback delay applied before master gain/limiter.
+    pub delay: Option<DelayConfig>,
+}
+
 /// Audio-thread `aethergate::Process` for Minstrel.
 pub struct MinstrelProcess {
     mode: EngineMode,
     controls: Arc<MinstrelControls>,
+    fx_config: MasterFxConfig,
+    eq_l: Option<Biquad>,
+    eq_r: Option<Biquad>,
+    delay: Option<StereoDelay>,
     gain: Option<Gain>,
     limiter: Option<Limiter>,
     scratch_l: Vec<f32>,
@@ -344,6 +359,10 @@ impl MinstrelProcess {
                 cursor: 0,
             },
             controls,
+            fx_config: MasterFxConfig::default(),
+            eq_l: None,
+            eq_r: None,
+            delay: None,
             gain: None,
             limiter: None,
             scratch_l: Vec::new(),
@@ -364,6 +383,10 @@ impl MinstrelProcess {
                 cursor: 0,
             },
             controls,
+            fx_config: MasterFxConfig::default(),
+            eq_l: None,
+            eq_r: None,
+            delay: None,
             gain: None,
             limiter: None,
             scratch_l: Vec::new(),
@@ -387,6 +410,10 @@ impl MinstrelProcess {
                 frame_cursor: 0,
             },
             controls,
+            fx_config: MasterFxConfig::default(),
+            eq_l: None,
+            eq_r: None,
+            delay: None,
             gain: None,
             limiter: None,
             scratch_l: Vec::new(),
@@ -409,11 +436,21 @@ impl MinstrelProcess {
                 frame_cursor: 0,
             },
             controls,
+            fx_config: MasterFxConfig::default(),
+            eq_l: None,
+            eq_r: None,
+            delay: None,
             gain: None,
             limiter: None,
             scratch_l: Vec::new(),
             scratch_r: Vec::new(),
         }
+    }
+
+    /// Configures optional master FX (`Biquad` + `StereoDelay`) allocated during `prepare()`.
+    pub fn with_master_fx(mut self, fx: MasterFxConfig) -> Self {
+        self.fx_config = fx;
+        self
     }
 
     /// Parses and validates a `.sasplay` v1 JSON manifest, loads its assets via `load_asset`,
@@ -564,6 +601,18 @@ impl Process for MinstrelProcess {
     fn prepare(&mut self, granted: &Granted) {
         let rate = granted.rate.max(8_000);
         let max_frames = (granted.max_frames_per_call as usize).max(128);
+        self.eq_l = self
+            .fx_config
+            .biquad
+            .map(|cfg| Biquad::new(f64::from(rate), cfg));
+        self.eq_r = self
+            .fx_config
+            .biquad
+            .map(|cfg| Biquad::new(f64::from(rate), cfg));
+        self.delay = self
+            .fx_config
+            .delay
+            .map(|cfg| StereoDelay::new(cfg.delay_samples.max(1), cfg));
         self.gain = Gain::new(rate, 2, GainConfig::default()).ok();
         self.limiter = Limiter::new(rate, 2, LimiterConfig::SAFETY).ok();
         self.scratch_l.resize(max_frames, 0.0);
@@ -804,6 +853,20 @@ impl Process for MinstrelProcess {
                     r[i] = sum_r;
                 }
                 *frame_cursor += frames as u64;
+            }
+        }
+
+        if let Some(eq_l) = &mut self.eq_l {
+            eq_l.process_block(l);
+        }
+        if let Some(eq_r) = &mut self.eq_r {
+            eq_r.process_block(r);
+        }
+        if let Some(delay) = &mut self.delay {
+            for i in 0..frames {
+                let (dl, dr) = delay.process_sample(l[i], r[i]);
+                l[i] = dl;
+                r[i] = dr;
             }
         }
 
@@ -1295,6 +1358,79 @@ mod tests {
         assert!(
             max_peak > 0.1 && max_peak <= 0.72,
             "sasplay interactive bundle must render within safety limiter ceiling: {max_peak}"
+        );
+    }
+
+    #[test]
+    fn master_fx_biquad_and_delay_parity_and_safety_limiter() {
+        use cantrips::biquad::BiquadMode;
+
+        let rate = 48_000u32;
+        let samples: Vec<f32> = (0..4_096)
+            .map(|i| 0.8 * (i as f32 * 440.0 / rate as f32 * std::f32::consts::TAU).sin())
+            .collect();
+        let qoa_bytes = qoa::encode_qoa(&[&samples, &samples], rate).unwrap();
+        let clip = Arc::new(AudioClip::decode_bytes(&qoa_bytes).unwrap());
+
+        let fx = MasterFxConfig {
+            biquad: Some(BiquadConfig {
+                mode: BiquadMode::LowPass,
+                freq_hz: 4_000.0,
+                q: core::f64::consts::FRAC_1_SQRT_2,
+            }),
+            delay: Some(DelayConfig {
+                delay_samples: 64,
+                feedback: 0.35,
+                damping: 0.25,
+                mix: 0.3,
+            }),
+        };
+
+        let mut web = WebRunner::new(
+            Box::new(
+                MinstrelProcess::new_linear(
+                    Arc::clone(&clip),
+                    true,
+                    Arc::new(MinstrelControls::default()),
+                )
+                .with_master_fx(fx),
+            ),
+            rate,
+            2,
+            128,
+        );
+        let mut out_web = Vec::with_capacity(2_048);
+        for _ in 0..16 {
+            assert_eq!(web.render_quantum(128), 128);
+            out_web.extend_from_slice(web.planar_out_channel(0, 128).unwrap());
+        }
+
+        let mut offline = Offline::new(
+            rate,
+            2,
+            512,
+            Box::new(
+                MinstrelProcess::new_linear(clip, true, Arc::new(MinstrelControls::default()))
+                    .with_master_fx(fx),
+            ),
+        );
+        let mut out_off = Vec::with_capacity(2_048);
+        let mut block = vec![0.0f32; 2 * 512];
+        for _ in 0..4 {
+            offline.render(&mut block);
+            for frame in block.as_chunks::<2>().0 {
+                out_off.push(frame[0]);
+            }
+        }
+
+        assert_eq!(
+            out_web, out_off,
+            "master Biquad + StereoDelay FX must match across WebRunner (128) and Offline (512)"
+        );
+        let max_peak = out_off.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_peak > 0.2 && max_peak <= 0.72,
+            "master FX output must stay within safety limiter ceiling: {max_peak}"
         );
     }
 }
