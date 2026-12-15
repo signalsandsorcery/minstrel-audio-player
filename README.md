@@ -14,6 +14,12 @@ Minstrel is built 100% on the MIT-licensed Signals & Sorcery Rust audio componen
 - **Nonlinear Interactive & Autonomous Playback:** Drives `wayfinder::Director` across Themes $A, B, C$ and transition bridges with pre-entry pickups, post-exit tail fadeouts, and autonomous progression for passive listening.
 - **Platform scope:** the playback core and browser runner are developer targets. Check [Aethergate](https://github.com/signalsandsorcery/aethergate-audio-platform) for native device support.
 
+## Playback roadmap
+
+The first Lab export phase gives Minstrel one song with rendered scenes and directed transitions, including entrances from silence and exits to silence. The player will follow authored joins whether the listener picks a scene or automatic playback advances the song.
+
+The second phase extends `.sasplay` to multiple songs and stable scene identities. Minstrel will resolve song destinations and direct scene destinations across songs, along the paths the author defines. Earlier draft bundles stay part of playback regression testing. [Lab workflow](https://signalsandsorcery.com/app/#from-studio-to-lab)
+
 ## Licence
 
 The [workspace manifest](Cargo.toml) declares GPL-3.0-or-later. The underlying Signals & Sorcery audio components use MIT.
