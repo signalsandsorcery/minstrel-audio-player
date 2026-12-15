@@ -1,12 +1,20 @@
 # Minstrel Audio Player
 
+<p align="center">
+  <img src="docs/images/minstrel.png" alt="A mechanical harp sends waves to twin gramophone horns" width="540">
+</p>
+
 **The Signals & Sorcery interactive audio player prototype, with a Rust playback core and a browser prototype.**
 
-Minstrel is built 100% on the MIT-licensed Signals & Sorcery Rust audio components (`aethergate`, `cantrips`, `scriptorium`, `orrery`, `wayfinder`). The project explores gapless playback, multi-stem arrangements and nonlinear interactive music using the draft [`.sasplay` format](https://github.com/signalsandsorcery/sas-interactive-contract).
+Minstrel combines Signals & Sorcery audio libraries in a Rust player. The project explores gapless playback, multi-stem arrangements and nonlinear interactive music using the draft [`.sasplay` format](https://github.com/signalsandsorcery/sas-interactive-contract).
 
 **Status: Early prototype.** The [engine](crates/minstrel-engine/) and [web crate](crates/minstrel-web/) are public. Native Android and iOS playback are under development.
 
 [Components](https://signalsandsorcery.com/components/) · [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) · [Wayfinder](https://github.com/signalsandsorcery/wayfinder-interactive-music)
+
+## Before building
+
+The [engine manifest](crates/minstrel-engine/Cargo.toml) uses relative paths to sibling repositories. Keep Aethergate, Cantrips, Procession, Scriptorium, Wayfinder and the interactive contract beside this checkout under their GitHub repository names. Check the manifest for pinned revisions and the [toolchain file](rust-toolchain.toml) for the Rust version.
 
 ## What exists now (`crates/minstrel-engine`)
 
