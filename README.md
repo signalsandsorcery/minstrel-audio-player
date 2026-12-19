@@ -6,7 +6,7 @@
 
 **The Signals & Sorcery interactive audio player prototype, with a Rust playback core and a browser prototype.**
 
-Minstrel combines Signals & Sorcery audio libraries in a Rust player. The project explores gapless playback, multi-stem arrangements and nonlinear interactive music using the draft [`.sasplay` format](https://github.com/signalsandsorcery/sas-interactive-contract).
+Minstrel combines Signals & Sorcery audio libraries in a Rust player. The project explores gapless playback, multi-stem arrangements and nonlinear interactive music using the draft [`.sasplay` format](https://github.com/signalsandsorcery/runepact-contract).
 
 **Status: Early prototype.** The [engine](crates/minstrel-engine/) and [web crate](crates/minstrel-web/) are public. Native Android and iOS playback are under development.
 
