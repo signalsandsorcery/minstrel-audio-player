@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use aethergate_web::WebRunner;
 use minstrel_engine::{AudioClip, MinstrelControls, MinstrelProcess, SegmentBank};
-use orrery_time::{Grid, MeterChange, TempoChange, TempoMap, PPQ};
+use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
 use scriptorium_codec::qoa;
-use wayfinder::{BridgeId, BridgeSpec, SyncRule, ThemeId, ThemeSpec, TransitionEdge, TransitionGraph, TransitionKind};
+use wayfinder::{
+    BridgeId, BridgeSpec, SyncRule, ThemeId, ThemeSpec, TransitionEdge, TransitionGraph,
+    TransitionKind,
+};
 
 const MAX_FRAMES: usize = 128;
 
@@ -65,10 +68,22 @@ pub extern "C" fn start(sample_rate: u32) -> bool {
 
     let mut bank = SegmentBank::default();
     // Theme A (C minor), Theme B (Ab major), Theme C (G7 tension), Bridge (riser)
-    bank.insert_theme(ThemeId(1), synth_chord_qoa(rate, &[261.63, 311.13, 392.00], two_bar_frames));
-    bank.insert_theme(ThemeId(2), synth_chord_qoa(rate, &[207.65, 261.63, 311.13], two_bar_frames));
-    bank.insert_theme(ThemeId(3), synth_chord_qoa(rate, &[196.00, 246.94, 349.23], two_bar_frames));
-    bank.insert_bridge(BridgeId(10), synth_chord_qoa(rate, &[293.66, 392.00, 493.88], one_bar_frames));
+    bank.insert_theme(
+        ThemeId(1),
+        synth_chord_qoa(rate, &[261.63, 311.13, 392.00], two_bar_frames),
+    );
+    bank.insert_theme(
+        ThemeId(2),
+        synth_chord_qoa(rate, &[207.65, 261.63, 311.13], two_bar_frames),
+    );
+    bank.insert_theme(
+        ThemeId(3),
+        synth_chord_qoa(rate, &[196.00, 246.94, 349.23], two_bar_frames),
+    );
+    bank.insert_bridge(
+        BridgeId(10),
+        synth_chord_qoa(rate, &[293.66, 392.00, 493.88], one_bar_frames),
+    );
 
     let make_theme = |id: ThemeId| ThemeSpec {
         id,
@@ -96,7 +111,11 @@ pub extern "C" fn start(sample_rate: u32) -> bool {
 
     let Ok(graph) = TransitionGraph::new(
         ThemeId(1),
-        vec![make_theme(ThemeId(1)), make_theme(ThemeId(2)), make_theme(ThemeId(3))],
+        vec![
+            make_theme(ThemeId(1)),
+            make_theme(ThemeId(2)),
+            make_theme(ThemeId(3)),
+        ],
         vec![BridgeSpec {
             id: BridgeId(10),
             tempo_map: map,

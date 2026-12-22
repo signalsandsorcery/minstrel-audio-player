@@ -1,0 +1,21 @@
+# The sibling repositories this one builds against, one per line:
+#
+#   <repository under github.com/signalsandsorcery> <full 40-character commit>
+#
+# CI checks each one out beside this repository at exactly that commit (.github/siblings.sh). A path dependency on a
+# sibling with no line here fails CI: a sibling never floats on its main branch.
+#
+# To move a sibling, change its commit here in the same pull request that needs the newer code, and run
+# `cargo update -p <crate>` if the sibling's own dependencies changed.
+
+# Not yet the commit this workspace needs: the Android bridge turns on aethergate-android's native-aaudio feature,
+# which is not on aethergate's main. Move this to the commit that adds it.
+aethergate-audio-platform 6c6196e507f9003ec123d183bdd9b62710c3e54e
+cantrips-audio-dsp b4b5e98bc41044447233e4d68f578be7ad588cbd
+procession-timeline-engine f64954a0e2d33e39caca14dda0138728fe2a652c
+# The commit of runepact-contract's pull request 2, which adds runepact-reader. Move it to main once that merges.
+runepact-contract 10e016a8470aba6b5475d5c8a162576d25618c6e
+# The commit of scriptorium-audio-media's pull request 3, which adds scriptorium-flac (runepact-reader reads FLAC
+# with it). Move it to main once that merges.
+scriptorium-audio-media 9c4bfb59b1ede5cec45422b0b0ff4fba6182990f
+wayfinder-interactive-music 09d586a94c6082b90400cec1025ba289a9edf851
