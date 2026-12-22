@@ -14,6 +14,6 @@ crate-type = ["cdylib"]
 [dependencies]
 aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }
 minstrel-engine = { path = "../minstrel-engine" }
-orrery-time = { git = "https://github.com/signalsandsorcery/orrery-musical-time.git", rev = "bcb4a387671c3c01b27d247794dd94d3bcda75eb" }
+orrery-time = "0.4.0"
 scriptorium-codec = { path = "../../../scriptorium-audio-media/crates/scriptorium-codec" }
 wayfinder = { path = "../../../wayfinder-interactive-music/crates/wayfinder" }

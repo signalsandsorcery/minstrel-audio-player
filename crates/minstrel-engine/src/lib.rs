@@ -20,7 +20,7 @@ use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
 use orrery_time::{Grid, MeterChange, TempoChange, TempoMap};
 use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
-use sas_interactive_contract::{SasplayManifest, SyncMode, TransitionKindSpec};
+use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
 use wayfinder::{
     BridgeId, BridgeSpec, Director, DirectorAction, SegmentRef, SyncRule, ThemeId, ThemeSpec,
@@ -901,7 +901,7 @@ impl Process for MinstrelProcess {
 mod tests {
     use aethergate::Offline;
     use aethergate_web::WebRunner;
-    use orrery_time::{Grid, MeterChange, TempoChange, TempoMap, PPQ};
+    use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
     use wayfinder::{BridgeSpec, SyncRule, ThemeSpec, TransitionEdge, TransitionKind};
 
     use super::*;
@@ -922,7 +922,12 @@ mod tests {
         let mut web = WebRunner::new(Box::new(proc), rate, 2, 128);
         assert_eq!(web.render_quantum(128), 128);
         assert!(controls.meters.peak() > 0.05);
-        assert!(web.planar_out_channel(0, 128).unwrap().iter().any(|&s| s.abs() > 0.05));
+        assert!(
+            web.planar_out_channel(0, 128)
+                .unwrap()
+                .iter()
+                .any(|&s| s.abs() > 0.05)
+        );
     }
 
     #[test]
@@ -1004,7 +1009,10 @@ mod tests {
                 max_peak = max_peak.max(s.abs());
             }
         }
-        assert!(max_peak > 0.1 && max_peak <= 0.72, "safety limiter ceiling held: {max_peak}");
+        assert!(
+            max_peak > 0.1 && max_peak <= 0.72,
+            "safety limiter ceiling held: {max_peak}"
+        );
     }
 
     #[test]
@@ -1065,7 +1073,10 @@ mod tests {
                 out_b.push(frame[0]);
             }
         }
-        assert_eq!(out_a, out_b, "8-stem solo output must match across 128 vs 512");
+        assert_eq!(
+            out_a, out_b,
+            "8-stem solo output must match across 128 vs 512"
+        );
 
         // 2. Un-solo all 8 stems at full scale -> safety limiter ceiling holds <= 0.72
         stems[0].control.set_solo(false);
@@ -1086,8 +1097,8 @@ mod tests {
     #[test]
     fn procession_timeline_arrangement_export_and_parity() {
         use procession::{
-            AudioId, AudioSource, Caps, Config as ProcConfig, Lane, LaneKind, Plan, PlayerCaps,
-            Region, Sequencer, Source, TestMap, Timeline, Window, PPQ as PROC_PPQ,
+            AudioId, AudioSource, Caps, Config as ProcConfig, Lane, LaneKind, PPQ as PROC_PPQ,
+            Plan, PlayerCaps, Region, Sequencer, Source, TestMap, Timeline, Window,
         };
 
         let rate = 48_000u32;
