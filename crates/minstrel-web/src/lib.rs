@@ -166,6 +166,84 @@ pub extern "C" fn trigger_theme(id: u32) {
     });
 }
 
+/// Stay: keeps the scene that is playing at its next boundary. A pending scene change is taken back if its own
+/// audio has not begun. The answer arrives with the next rendered block: read [`stay_report`].
+#[unsafe(no_mangle)]
+pub extern "C" fn stay() {
+    STATE.with_borrow(|s| {
+        if let Some(st) = s {
+            st.controls.request_stay();
+        }
+    });
+}
+
+/// Withdraws a Stay before the boundary it holds. The answer arrives with the next rendered block.
+#[unsafe(no_mangle)]
+pub extern "C" fn withdraw_stay() {
+    STATE.with_borrow(|s| {
+        if let Some(st) = s {
+            st.controls.withdraw_stay();
+        }
+    });
+}
+
+/// The latest answer to a request for a scene ([`trigger_theme`]): `serial << 8 | code`. Every request is
+/// answered by the next rendered block. The serial counts scene answers from 1 and is 0 until the first, so a
+/// caller that read it before asking sees its own answer when the serial changes. The code is
+/// `minstrel_engine::SceneCode::number`: 12 to 14 are done (the change is pending; the scene asked for is
+/// playing and the pending change was taken back; it is playing and nothing was pending), 11 and 15 to 18 are
+/// refusals (not an interactive song; no such scene; no join from here; another change is committed; a
+/// transition is playing).
+#[unsafe(no_mangle)]
+pub extern "C" fn scene_report() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref().map_or(0, |st| {
+            let report = st.controls.scene_report();
+            (report.serial << 8) | report.code.number()
+        })
+    })
+}
+
+/// The latest answer to a Stay or a withdrawal: `serial << 8 | code`. The serial counts answers from 1 and is 0
+/// until the first, so a caller that read it before asking sees its own answer when the serial changes. The
+/// code is `minstrel_engine::StayCode::number`: 1 to 4 are done (held; held and the change taken back; the
+/// change taken back; withdrawn), 5 to 11 are refusals.
+#[unsafe(no_mangle)]
+pub extern "C" fn stay_report() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref().map_or(0, |st| {
+            let report = st.controls.stay_report();
+            (report.serial << 8) | report.code.number()
+        })
+    })
+}
+
+/// Whether a Stay holds the next boundary, as of the last rendered block.
+#[unsafe(no_mangle)]
+pub extern "C" fn stay_held() -> bool {
+    STATE.with_borrow(|s| s.as_ref().is_some_and(|st| st.controls.stay_held()))
+}
+
+/// The scene that is playing or being entered, as of the last rendered block (`0` before the first block).
+#[unsafe(no_mangle)]
+pub extern "C" fn current_theme() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|st| st.controls.current_theme())
+            .map_or(0, |theme| theme.0)
+    })
+}
+
+/// The destination of the pending scene change, as of the last rendered block (`0` when none is pending).
+#[unsafe(no_mangle)]
+pub extern "C" fn pending_theme() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|st| st.controls.pending_change())
+            .map_or(0, |theme| theme.0)
+    })
+}
+
 /// Sets master gain in dB.
 #[unsafe(no_mangle)]
 pub extern "C" fn set_gain_db(db: f32) {
