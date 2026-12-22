@@ -7,8 +7,12 @@ class MinstrelProcessor extends AudioWorkletProcessor {
       throw new Error(`Minstrel failed to start at ${sampleRate} Hz`);
     }
     this.framesSinceMeter = 0;
+    this.stayReport = this.wasm.stay_report();
+    this.sceneReport = this.wasm.scene_report();
     this.port.onmessage = ({ data }) => {
       if (data.type === 'theme') this.wasm.trigger_theme(data.id);
+      else if (data.type === 'stay') this.wasm.stay();
+      else if (data.type === 'withdraw-stay') this.wasm.withdraw_stay();
       else if (data.type === 'gain') this.wasm.set_gain_db(data.db);
       else if (data.type === 'pause') this.wasm.set_paused(data.paused);
     };
@@ -24,6 +28,23 @@ class MinstrelProcessor extends AudioWorkletProcessor {
       } else {
         output[c].fill(0);
       }
+    }
+    // A scene request, a Stay and a withdrawal are each answered by the block that follows: `serial` changes
+    // with every answer of its kind. The scene answer goes first, as the player acts on the request first.
+    const state = () => ({
+      held: Boolean(this.wasm.stay_held()),
+      theme: this.wasm.current_theme(),
+      pending: this.wasm.pending_theme(),
+    });
+    const scene = this.wasm.scene_report();
+    if (scene !== this.sceneReport) {
+      this.sceneReport = scene;
+      this.port.postMessage({ type: 'scene', serial: scene >>> 8, code: scene & 0xff, ...state() });
+    }
+    const report = this.wasm.stay_report();
+    if (report !== this.stayReport) {
+      this.stayReport = report;
+      this.port.postMessage({ type: 'stay', serial: report >>> 8, code: report & 0xff, ...state() });
     }
     this.framesSinceMeter += frames;
     if (this.framesSinceMeter >= sampleRate / 20) {

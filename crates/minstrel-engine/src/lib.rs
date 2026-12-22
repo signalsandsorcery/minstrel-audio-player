@@ -23,9 +23,256 @@ use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, Reg
 use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
 use wayfinder::{
-    BridgeId, BridgeSpec, Director, DirectorAction, SegmentRef, SyncRule, ThemeId, ThemeSpec,
-    TransitionEdge, TransitionGraph, TransitionKind,
+    BridgeId, BridgeSpec, Director, DirectorAction, RequestAccepted, RequestRefusal, SegmentRef,
+    StayRefusal, SyncRule, ThemeId, ThemeSpec, TransitionEdge, TransitionGraph, TransitionKind,
 };
+
+/// No Stay command is waiting.
+const STAY_NONE: u32 = 0;
+/// [`MinstrelControls::request_stay`] is waiting.
+const STAY_REQUEST: u32 = 1;
+/// [`MinstrelControls::withdraw_stay`] is waiting.
+const STAY_WITHDRAW: u32 = 2;
+
+/// How the player answered a Stay or a withdrawal. The text of each is the code every host reports, and its
+/// number is what a host without strings (the Web export, a C struct) reads. Neither changes; new answers take
+/// new numbers. [`SceneCode`] continues the same numbers, so a host keeps one table for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum StayCode {
+    /// No Stay has been answered yet.
+    None = 0,
+    /// The scene's next pass end is held: it plays once more from its top.
+    Held = 1,
+    /// The pending scene change was taken back, and the next pass end is held.
+    HeldChangeCancelled = 2,
+    /// The pending scene change was taken back. Nothing is held: this visit's Stay was already used.
+    ChangeCancelled = 3,
+    /// The held pass end was withdrawn and the Stay given back.
+    Withdrawn = 4,
+    /// Refused: a transition is playing. It completes.
+    InTransition = 5,
+    /// Refused: the scene change is committed, or the pass has ended.
+    TooLate = 6,
+    /// Refused: this visit's Stay was used on an earlier pass, and nothing is pending.
+    Spent = 7,
+    /// Refused: the next pass end is already held.
+    AlreadyHeld = 8,
+    /// Refused: nothing is held to withdraw.
+    NotHeld = 9,
+    /// Refused: the held pass end has been reached.
+    Committed = 10,
+    /// Refused: this player is not playing an interactive song.
+    Unsupported = 11,
+}
+
+impl StayCode {
+    const ALL: [StayCode; 12] = [
+        StayCode::None,
+        StayCode::Held,
+        StayCode::HeldChangeCancelled,
+        StayCode::ChangeCancelled,
+        StayCode::Withdrawn,
+        StayCode::InTransition,
+        StayCode::TooLate,
+        StayCode::Spent,
+        StayCode::AlreadyHeld,
+        StayCode::NotHeld,
+        StayCode::Committed,
+        StayCode::Unsupported,
+    ];
+
+    /// The code as every host reports it. Stable.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StayCode::None => "NONE",
+            StayCode::Held => "STAY_HELD",
+            StayCode::HeldChangeCancelled => "STAY_HELD_CHANGE_CANCELLED",
+            StayCode::ChangeCancelled => "STAY_CHANGE_CANCELLED",
+            StayCode::Withdrawn => "STAY_WITHDRAWN",
+            StayCode::InTransition => "STAY_IN_TRANSITION",
+            StayCode::TooLate => "STAY_TOO_LATE",
+            StayCode::Spent => "STAY_SPENT",
+            StayCode::AlreadyHeld => "STAY_ALREADY_HELD",
+            StayCode::NotHeld => "STAY_NOT_HELD",
+            StayCode::Committed => "STAY_COMMITTED",
+            StayCode::Unsupported => "UNSUPPORTED",
+        }
+    }
+
+    /// The code as a number, 0 to 11 in the order the answers are declared. Stable.
+    pub fn number(self) -> u32 {
+        self as u32
+    }
+
+    /// The answer a number stands for. `None` for a number this player does not know.
+    pub fn from_number(number: u32) -> Option<Self> {
+        Self::ALL.get(number as usize).copied()
+    }
+
+    /// True when the Stay or the withdrawal was done.
+    pub fn accepted(self) -> bool {
+        matches!(
+            self,
+            StayCode::Held
+                | StayCode::HeldChangeCancelled
+                | StayCode::ChangeCancelled
+                | StayCode::Withdrawn
+        )
+    }
+
+    fn from_refusal(refusal: StayRefusal) -> Self {
+        match refusal {
+            StayRefusal::InTransition => StayCode::InTransition,
+            StayRefusal::TooLate => StayCode::TooLate,
+            StayRefusal::Spent => StayCode::Spent,
+            StayRefusal::AlreadyHeld => StayCode::AlreadyHeld,
+            StayRefusal::NotHeld => StayCode::NotHeld,
+            StayRefusal::Committed => StayCode::Committed,
+            // `StayRefusal` is open: a refusal this player does not know is still a refusal.
+            _ => StayCode::Unsupported,
+        }
+    }
+}
+
+/// The player's latest answer to a Stay or a withdrawal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StayReport {
+    /// Counts answers, from 1, wrapping after 16,777,215. It changes with every answer, so a caller that read
+    /// it before asking knows when its own answer has arrived.
+    pub serial: u32,
+    /// The answer.
+    pub code: StayCode,
+}
+
+/// How the player answered a request for a scene. Every request is answered: one the song cannot honour is
+/// refused with its reason, never dropped. The numbers continue [`StayCode`]'s and share its `UNSUPPORTED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum SceneCode {
+    /// No scene request has been answered yet.
+    None = 0,
+    /// Refused: this player is not playing an interactive song.
+    Unsupported = 11,
+    /// The change is pending: the scene asked for comes at the playing scene's next boundary.
+    Queued = 12,
+    /// The scene asked for is the one playing: the pending change was taken back. Nothing is held.
+    ChangeCancelled = 13,
+    /// The scene asked for is the one playing and nothing was pending. Nothing changed.
+    AlreadyPlaying = 14,
+    /// Refused: the song has no such scene.
+    Unknown = 15,
+    /// Refused: the song has no join from the scene playing to the one asked for.
+    NoJoin = 16,
+    /// Refused: another scene change is committed.
+    TooLate = 17,
+    /// Refused: a transition is playing. It completes.
+    InTransition = 18,
+}
+
+impl SceneCode {
+    const ALL: [SceneCode; 9] = [
+        SceneCode::None,
+        SceneCode::Unsupported,
+        SceneCode::Queued,
+        SceneCode::ChangeCancelled,
+        SceneCode::AlreadyPlaying,
+        SceneCode::Unknown,
+        SceneCode::NoJoin,
+        SceneCode::TooLate,
+        SceneCode::InTransition,
+    ];
+
+    /// The code as every host reports it. Stable.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SceneCode::None => "NONE",
+            SceneCode::Unsupported => "UNSUPPORTED",
+            SceneCode::Queued => "SCENE_QUEUED",
+            SceneCode::ChangeCancelled => "SCENE_CHANGE_CANCELLED",
+            SceneCode::AlreadyPlaying => "SCENE_ALREADY_PLAYING",
+            SceneCode::Unknown => "SCENE_UNKNOWN",
+            SceneCode::NoJoin => "SCENE_NO_JOIN",
+            SceneCode::TooLate => "SCENE_TOO_LATE",
+            SceneCode::InTransition => "SCENE_IN_TRANSITION",
+        }
+    }
+
+    /// The code as a number: 0, or 11 to 18. Stable.
+    pub fn number(self) -> u32 {
+        self as u32
+    }
+
+    /// The answer a number stands for. `None` for a number that is not a scene answer this player knows.
+    pub fn from_number(number: u32) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|code| code.number() == number)
+    }
+
+    /// True when the request was honoured: the change is pending, or the scene asked for is the one playing.
+    pub fn accepted(self) -> bool {
+        matches!(
+            self,
+            SceneCode::Queued | SceneCode::ChangeCancelled | SceneCode::AlreadyPlaying
+        )
+    }
+
+    fn from_answer(answer: Result<RequestAccepted, RequestRefusal>) -> Self {
+        match answer {
+            Ok(RequestAccepted::Queued { .. }) => SceneCode::Queued,
+            Ok(RequestAccepted::ChangeCancelled { .. }) => SceneCode::ChangeCancelled,
+            Ok(RequestAccepted::AlreadyPlaying) => SceneCode::AlreadyPlaying,
+            Err(RequestRefusal::UnknownTheme) => SceneCode::Unknown,
+            Err(RequestRefusal::NoJoin) => SceneCode::NoJoin,
+            Err(RequestRefusal::TooLate) => SceneCode::TooLate,
+            Err(RequestRefusal::InTransition) => SceneCode::InTransition,
+            // `RequestRefusal` is open: a refusal this player does not know is still a refusal.
+            Err(_) => SceneCode::Unsupported,
+        }
+    }
+}
+
+/// The player's latest answer to a request for a scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneReport {
+    /// Counts answers, from 1, wrapping after 16,777,215, apart from [`StayReport::serial`]. It changes with
+    /// every answer, so a caller that read it before asking knows when its own answer has arrived.
+    pub serial: u32,
+    /// The answer.
+    pub code: SceneCode,
+}
+
+/// Everything the controls report about scenes and Stay, as of the end of one audio block. The five values
+/// belong together: they are never a mix of two blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlSnapshot {
+    /// The latest answer to a Stay or a withdrawal.
+    pub stay: StayReport,
+    /// The latest answer to a request for a scene.
+    pub scene: SceneReport,
+    /// Whether a Stay holds the next pass end.
+    pub held: bool,
+    /// The scene that is playing or being entered. `None` before the first block and outside interactive mode.
+    pub current: Option<ThemeId>,
+    /// The destination of the pending scene change.
+    pub pending: Option<ThemeId>,
+}
+
+/// The report word that follows `word` and carries `code`: the serial in the upper 24 bits, the code's number
+/// in the lower 8. The serial counts from 1 and wraps to 1, so 0 always means "no answer yet".
+fn next_report(word: u32, code: u32) -> u32 {
+    let serial = (word >> 8).wrapping_add(1) & 0x00FF_FFFF;
+    (serial.max(1) << 8) | code
+}
+
+/// A theme as the controls store it (`u32::MAX` = none).
+fn theme_word(theme: Option<ThemeId>) -> u32 {
+    theme.map_or(u32::MAX, |theme| theme.0)
+}
 
 /// Errors returned when loading audio or configuring Minstrel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +386,20 @@ pub struct MinstrelControls {
     paused: AtomicBool,
     /// Pending interactive transition target (`u32::MAX` = none).
     pending_theme: AtomicU32,
+    /// A Stay or a withdrawal waiting for the audio thread (`STAY_NONE` = none).
+    stay_command: AtomicU32,
+    /// Guards the five report values below: even while they are whole, odd while the audio thread writes them.
+    report_guard: AtomicU32,
+    /// The latest Stay answer: the serial in the upper 24 bits, the code's number in the lower 8.
+    stay_report: AtomicU32,
+    /// The latest scene answer, in the same form.
+    scene_report: AtomicU32,
+    /// The theme that is playing or being entered (`u32::MAX` = not an interactive song, or not started).
+    current_theme: AtomicU32,
+    /// The destination of the scene change that is pending (`u32::MAX` = none).
+    pending_change: AtomicU32,
+    /// Whether a Stay holds the next pass end.
+    stay_held: AtomicBool,
     /// Live peak/RMS meters.
     pub meters: MeterSnapshot,
 }
@@ -149,6 +410,13 @@ impl Default for MinstrelControls {
             gain_db_bits: AtomicU32::new(0.0f32.to_bits()),
             paused: AtomicBool::new(false),
             pending_theme: AtomicU32::new(u32::MAX),
+            stay_command: AtomicU32::new(STAY_NONE),
+            report_guard: AtomicU32::new(0),
+            stay_report: AtomicU32::new(0),
+            scene_report: AtomicU32::new(0),
+            current_theme: AtomicU32::new(u32::MAX),
+            pending_change: AtomicU32::new(u32::MAX),
+            stay_held: AtomicBool::new(false),
             meters: MeterSnapshot::default(),
         }
     }
@@ -166,8 +434,131 @@ impl MinstrelControls {
     }
 
     /// Requests a bar/beat-quantized transition to `theme` (for interactive mode).
+    ///
+    /// The audio thread acts on it at the start of its next block and answers through
+    /// [`MinstrelControls::snapshot`] (`scene`): the change is pending, or why it is not. Every request is
+    /// answered. One request waits at a time: a second one made before the next block takes its place, and one
+    /// answer is given. While playback is paused nothing is answered: the request waits for the next block
+    /// that plays. (`ThemeId(u32::MAX)` is the empty request: it asks for nothing and is not answered.)
     pub fn request_theme(&self, theme: ThemeId) {
-        self.pending_theme.store(theme.0, Ordering::Relaxed);
+        self.pending_theme.store(theme.0, Ordering::Release);
+    }
+
+    /// Stay: keep the scene that is playing at its next boundary.
+    ///
+    /// The audio thread acts on it at the start of its next block, after any scene request made in the same
+    /// block, and answers through [`MinstrelControls::stay_report`]. A pending scene change is taken back if
+    /// its own audio has not begun, and the scene's next pass end is held if this visit still has its Stay. A
+    /// transition that is playing completes. While playback is paused nothing is answered and the serial does
+    /// not move: the command waits for the next block that plays.
+    pub fn request_stay(&self) {
+        self.stay_command.store(STAY_REQUEST, Ordering::Release);
+    }
+
+    /// Withdraws a Stay's held pass end before it is reached. A scene change that the Stay took back does not
+    /// return: ask for the scene again. Answered through [`MinstrelControls::stay_report`].
+    pub fn withdraw_stay(&self) {
+        self.stay_command.store(STAY_WITHDRAW, Ordering::Release);
+    }
+
+    /// Everything the controls report about scenes and Stay, read together: both latest answers, whether a
+    /// pass end is held, the scene playing and the pending one, all as of the end of one audio block.
+    ///
+    /// Safe from any thread and never blocks the audio thread, which writes without waiting for readers. A
+    /// reader that arrives while the audio thread is writing (a few stores, once per block in which something
+    /// changed) reads again.
+    pub fn snapshot(&self) -> ControlSnapshot {
+        loop {
+            let guard = self.report_guard.load(Ordering::SeqCst);
+            if guard & 1 == 0 {
+                let stay = self.stay_report.load(Ordering::SeqCst);
+                let scene = self.scene_report.load(Ordering::SeqCst);
+                let current = self.current_theme.load(Ordering::SeqCst);
+                let pending = self.pending_change.load(Ordering::SeqCst);
+                let held = self.stay_held.load(Ordering::SeqCst);
+                // Unchanged guard: no write began since the first read, so the five values are one block's.
+                if self.report_guard.load(Ordering::SeqCst) == guard {
+                    return ControlSnapshot {
+                        stay: StayReport {
+                            serial: stay >> 8,
+                            code: StayCode::from_number(stay & 0xFF).unwrap_or(StayCode::None),
+                        },
+                        scene: SceneReport {
+                            serial: scene >> 8,
+                            code: SceneCode::from_number(scene & 0xFF).unwrap_or(SceneCode::None),
+                        },
+                        held,
+                        current: (current != u32::MAX).then_some(ThemeId(current)),
+                        pending: (pending != u32::MAX).then_some(ThemeId(pending)),
+                    };
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The latest answer to a Stay or a withdrawal. One value of [`MinstrelControls::snapshot`].
+    pub fn stay_report(&self) -> StayReport {
+        self.snapshot().stay
+    }
+
+    /// The latest answer to a request for a scene. One value of [`MinstrelControls::snapshot`].
+    pub fn scene_report(&self) -> SceneReport {
+        self.snapshot().scene
+    }
+
+    /// Whether a Stay holds the next pass end, as of the last audio block.
+    pub fn stay_held(&self) -> bool {
+        self.snapshot().held
+    }
+
+    /// The scene that is playing or being entered, as of the last audio block. `None` before the first block
+    /// and outside interactive mode.
+    pub fn current_theme(&self) -> Option<ThemeId> {
+        self.snapshot().current
+    }
+
+    /// The destination of the pending scene change, as of the last audio block.
+    pub fn pending_change(&self) -> Option<ThemeId> {
+        self.snapshot().pending
+    }
+
+    /// Audio thread only: publishes the state at the end of a block, with the answers given in it. Each answer
+    /// takes the next serial of its kind. A block that changed nothing writes nothing.
+    fn publish(
+        &self,
+        stay: Option<StayCode>,
+        scene: Option<SceneCode>,
+        current: Option<ThemeId>,
+        pending: Option<ThemeId>,
+        held: bool,
+    ) {
+        let old_stay = self.stay_report.load(Ordering::Relaxed);
+        let old_scene = self.scene_report.load(Ordering::Relaxed);
+        let new_stay = stay.map_or(old_stay, |code| next_report(old_stay, code.number()));
+        let new_scene = scene.map_or(old_scene, |code| next_report(old_scene, code.number()));
+        let current = theme_word(current);
+        let pending = theme_word(pending);
+        if new_stay == old_stay
+            && new_scene == old_scene
+            && self.current_theme.load(Ordering::Relaxed) == current
+            && self.pending_change.load(Ordering::Relaxed) == pending
+            && self.stay_held.load(Ordering::Relaxed) == held
+        {
+            return;
+        }
+        // Only this thread writes the guard. Odd from here to the last store: a reader that sees it, or sees
+        // it change, reads again.
+        let guard = self.report_guard.load(Ordering::Relaxed);
+        self.report_guard
+            .store(guard.wrapping_add(1), Ordering::SeqCst);
+        self.stay_report.store(new_stay, Ordering::SeqCst);
+        self.scene_report.store(new_scene, Ordering::SeqCst);
+        self.current_theme.store(current, Ordering::SeqCst);
+        self.pending_change.store(pending, Ordering::SeqCst);
+        self.stay_held.store(held, Ordering::SeqCst);
+        self.report_guard
+            .store(guard.wrapping_add(2), Ordering::SeqCst);
     }
 }
 
@@ -401,9 +792,12 @@ impl MinstrelProcess {
         seed: u64,
         controls: Arc<MinstrelControls>,
     ) -> Self {
+        // One optional Stay adds a reprise: a visit to a scene has one. `with_stay_passes` changes it.
+        let mut director = Director::new(graph, seed);
+        director.set_stay_limit(1);
         Self {
             mode: EngineMode::Interactive {
-                director: Box::new(Director::new(graph, seed)),
+                director: Box::new(director),
                 bank,
                 voices: Vec::with_capacity(16),
                 actions: Vec::with_capacity(32),
@@ -419,6 +813,29 @@ impl MinstrelProcess {
             scratch_l: Vec::new(),
             scratch_r: Vec::new(),
         }
+    }
+
+    /// Sets how many Stays one visit to a scene may use (interactive mode; the default is one).
+    pub fn with_stay_passes(mut self, passes: u32) -> Self {
+        if let EngineMode::Interactive { director, .. } = &mut self.mode {
+            director.set_stay_limit(passes);
+        }
+        self
+    }
+
+    /// Sets whether a request for a scene needs a join the song has (interactive mode). With `true`, a request
+    /// from the scene playing to one it has no join to is refused with [`SceneCode::NoJoin`]. The default is
+    /// `false`: such a pair is crossed with a short fade, as before.
+    ///
+    /// The song decides this, never the host, so two players play one song the same way: the engine turns it
+    /// on when it opens a song whose joins are all authored, and a song of the older kind keeps its short
+    /// fade. That is why it is not public.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_authored_joins_only(mut self, only: bool) -> Self {
+        if let EngineMode::Interactive { director, .. } = &mut self.mode {
+            director.set_authored_edges_only(only);
+        }
+        self
     }
 
     /// Creates a `Procession` timeline arrangement player process.
@@ -637,6 +1054,17 @@ impl Process for MinstrelProcess {
         l.fill(0.0);
         r.fill(0.0);
 
+        // Only an interactive song has scenes to ask for or stay in: every other mode answers at once.
+        if !matches!(self.mode, EngineMode::Interactive { .. }) {
+            let stay = (self.controls.stay_command.swap(STAY_NONE, Ordering::AcqRel) != STAY_NONE)
+                .then_some(StayCode::Unsupported);
+            let scene = (self.controls.pending_theme.swap(u32::MAX, Ordering::AcqRel) != u32::MAX)
+                .then_some(SceneCode::Unsupported);
+            if stay.is_some() || scene.is_some() {
+                self.controls.publish(stay, scene, None, None, false);
+            }
+        }
+
         match &mut self.mode {
             EngineMode::Linear {
                 clip,
@@ -699,10 +1127,29 @@ impl Process for MinstrelProcess {
                 actions,
                 frame_cursor,
             } => {
+                // Nothing of this block has been rendered yet: `frame_cursor` is the first frame that can
+                // still change. Every request is answered; the answers go out with this block's state.
                 let target = self.controls.pending_theme.swap(u32::MAX, Ordering::AcqRel);
-                if target != u32::MAX {
-                    let _ = director.request_transition(ThemeId(target), *frame_cursor);
-                }
+                let scene_answer = (target != u32::MAX).then(|| {
+                    SceneCode::from_answer(director.request(ThemeId(target), *frame_cursor))
+                });
+                // After the scene request, so that a Stay asked for in the same block takes it back.
+                let stay_answer = match self.controls.stay_command.swap(STAY_NONE, Ordering::AcqRel)
+                {
+                    STAY_NONE => None,
+                    STAY_REQUEST => Some(match director.stay(*frame_cursor) {
+                        Ok(done) => match (done.cancelled, done.held_boundary) {
+                            (Some(_), Some(_)) => StayCode::HeldChangeCancelled,
+                            (Some(_), None) => StayCode::ChangeCancelled,
+                            (None, _) => StayCode::Held,
+                        },
+                        Err(refusal) => StayCode::from_refusal(refusal),
+                    }),
+                    _ => Some(match director.withdraw_stay(*frame_cursor) {
+                        Ok(_) => StayCode::Withdrawn,
+                        Err(refusal) => StayCode::from_refusal(refusal),
+                    }),
+                };
                 actions.clear();
                 let block_end = *frame_cursor + frames as u64;
                 director.advance_to(block_end, actions);
@@ -773,6 +1220,16 @@ impl Process for MinstrelProcess {
                     None => true,
                 });
                 *frame_cursor = block_end;
+
+                // What the controls report, as of this block's end, with the answers given in it.
+                let now = director.snapshot();
+                self.controls.publish(
+                    stay_answer,
+                    scene_answer,
+                    Some(now.current_theme),
+                    now.pending_theme,
+                    now.held_boundary.is_some(),
+                );
             }
             EngineMode::Arrangement {
                 player,
@@ -1443,5 +1900,553 @@ mod tests {
             max_peak > 0.2 && max_peak <= 0.72,
             "master FX output must stay within safety limiter ceiling: {max_peak}"
         );
+    }
+
+    #[test]
+    fn stay_codes_keep_their_numbers_and_words() {
+        let words = [
+            "NONE",
+            "STAY_HELD",
+            "STAY_HELD_CHANGE_CANCELLED",
+            "STAY_CHANGE_CANCELLED",
+            "STAY_WITHDRAWN",
+            "STAY_IN_TRANSITION",
+            "STAY_TOO_LATE",
+            "STAY_SPENT",
+            "STAY_ALREADY_HELD",
+            "STAY_NOT_HELD",
+            "STAY_COMMITTED",
+            "UNSUPPORTED",
+        ];
+        for (number, word) in words.iter().enumerate() {
+            let code = StayCode::from_number(number as u32).unwrap();
+            assert_eq!(code.number(), number as u32);
+            assert_eq!(code.as_str(), *word);
+            assert_eq!(code.accepted(), (1..=4).contains(&number), "{word}");
+        }
+        assert_eq!(StayCode::from_number(words.len() as u32), None);
+    }
+
+    #[test]
+    fn scene_codes_keep_their_numbers_and_words() {
+        // One table for a host: 0 to 11 are `StayCode`'s, and the scene answers go on from 12.
+        let words = [
+            (0, "NONE", false),
+            (11, "UNSUPPORTED", false),
+            (12, "SCENE_QUEUED", true),
+            (13, "SCENE_CHANGE_CANCELLED", true),
+            (14, "SCENE_ALREADY_PLAYING", true),
+            (15, "SCENE_UNKNOWN", false),
+            (16, "SCENE_NO_JOIN", false),
+            (17, "SCENE_TOO_LATE", false),
+            (18, "SCENE_IN_TRANSITION", false),
+        ];
+        for (number, word, accepted) in words {
+            let code = SceneCode::from_number(number).unwrap();
+            assert_eq!(code.number(), number);
+            assert_eq!(code.as_str(), word);
+            assert_eq!(code.accepted(), accepted, "{word}");
+        }
+        // A Stay answer's number is not a scene answer, and the two kinds share only NONE and UNSUPPORTED.
+        for number in (1..=10).chain(19..=255) {
+            assert_eq!(SceneCode::from_number(number), None, "{number}");
+        }
+        assert_eq!(StayCode::None.as_str(), SceneCode::None.as_str());
+        assert_eq!(
+            StayCode::Unsupported.number(),
+            SceneCode::Unsupported.number()
+        );
+        assert_eq!(
+            StayCode::Unsupported.as_str(),
+            SceneCode::Unsupported.as_str()
+        );
+    }
+
+    #[test]
+    fn a_snapshot_is_never_a_mix_of_two_blocks() {
+        // The audio thread publishes values that belong together; a reader on another thread sees one set or
+        // the next, never some of each.
+        const LAST: u32 = 200_000;
+        let controls = Arc::new(MinstrelControls::default());
+        let writer = Arc::clone(&controls);
+        let audio = std::thread::spawn(move || {
+            for n in 1..=LAST {
+                writer.publish(
+                    Some(StayCode::Held),
+                    Some(SceneCode::Queued),
+                    Some(ThemeId(n)),
+                    Some(ThemeId(n + 1)),
+                    n % 2 == 1,
+                );
+            }
+        });
+        let mut read = 0u64;
+        loop {
+            let now = controls.snapshot();
+            read += 1;
+            let Some(ThemeId(n)) = now.current else {
+                // Before the first publication.
+                assert_eq!(now, MinstrelControls::default().snapshot());
+                continue;
+            };
+            assert_eq!(now.pending, Some(ThemeId(n + 1)));
+            assert_eq!(now.held, n % 2 == 1);
+            assert_eq!((now.stay.serial, now.stay.code), (n, StayCode::Held));
+            assert_eq!((now.scene.serial, now.scene.code), (n, SceneCode::Queued));
+            if n == LAST {
+                break;
+            }
+        }
+        audio.join().unwrap();
+        assert!(read > 0);
+
+        // A block that changes nothing writes nothing, and an answer alone moves only its own serial.
+        let before = controls.snapshot();
+        controls.publish(None, None, before.current, before.pending, before.held);
+        assert_eq!(controls.snapshot(), before);
+        controls.publish(
+            None,
+            Some(SceneCode::Unknown),
+            before.current,
+            before.pending,
+            before.held,
+        );
+        let after = controls.snapshot();
+        assert_eq!(after.stay, before.stay);
+        assert_eq!(after.scene.serial, before.scene.serial + 1);
+        assert_eq!(after.scene.code, SceneCode::Unknown);
+    }
+
+    /// A bridge may start before the bar it leads out of (its pickup). A player that asks for one block at a
+    /// time must still play the pickup from its first frame, whatever the block size.
+    #[test]
+    fn a_bridge_pickup_is_heard_from_its_first_frame_at_every_block_size() {
+        // Scenes 1 and 2 are silent, so the first sound is the bridge: a steady level from its first frame.
+        // Scene 2 is asked for at frame 23,040 and the song leaves scene 1 at the bar, frame 96,000. Returns the
+        // first frame that is heard.
+        let first_heard = |block: u32, pickup: bool| -> usize {
+            let rate = 48_000u32;
+            let map = Arc::new(
+                TempoMap::new(
+                    rate,
+                    &[TempoChange::new(0, 120_000)],
+                    &[MeterChange::new(0, 4, 4)],
+                )
+                .unwrap(),
+            );
+            let level = |value: f32, frames: usize| -> Arc<AudioClip> {
+                let channel = vec![value; frames];
+                Arc::new(AudioClip::from_planar(rate, vec![channel.clone(), channel]).unwrap())
+            };
+            let mut bank = SegmentBank::default();
+            bank.insert_theme(ThemeId(1), level(0.0, 384_000));
+            bank.insert_theme(ThemeId(2), level(0.0, 384_000));
+            bank.insert_bridge(BridgeId(10), level(0.25, 96_000));
+            let scene = |id: u32| ThemeSpec {
+                id: ThemeId(id),
+                tempo_map: map.clone(),
+                length_ticks: 16 * PPQ,
+                exit_cues: vec![],
+                post_exit_tail_frames: 0,
+                default_sync: SyncRule::Grid(Grid::Bar),
+                autonomous: None,
+            };
+            let graph = TransitionGraph::new(
+                ThemeId(1),
+                vec![scene(1), scene(2)],
+                vec![BridgeSpec {
+                    id: BridgeId(10),
+                    tempo_map: map.clone(),
+                    length_ticks: 4 * PPQ,
+                    pre_entry_ticks: if pickup { PPQ } else { 0 },
+                    post_exit_tail_frames: 0,
+                }],
+                vec![TransitionEdge {
+                    from: ThemeId(1),
+                    to: ThemeId(2),
+                    sync: None,
+                    kind: TransitionKind::Bridge(BridgeId(10)),
+                }],
+                vec![],
+            )
+            .unwrap();
+            let controls = Arc::new(MinstrelControls::default());
+            let proc = MinstrelProcess::new_interactive(graph, bank, 1, Arc::clone(&controls));
+            let mut offline = Offline::new(rate, 2, block, Box::new(proc));
+            let frames = block as usize;
+            let mut buffer = vec![0.0f32; 2 * frames];
+            let mut heard = Vec::new();
+            for number in 0..(200_192 / frames) {
+                if number * frames == 23_040 {
+                    controls.request_theme(ThemeId(2));
+                }
+                offline.render(&mut buffer);
+                heard.extend_from_slice(&buffer);
+            }
+            heard
+                .chunks(2)
+                .position(|frame| frame[0].abs() > 0.01)
+                .expect("the bridge is heard")
+        };
+
+        // With no pickup the bridge starts at the bar. `at_the_bar` is frame 96,000 plus whatever the output
+        // chain delays every sound by, which no block size changes.
+        let at_the_bar = first_heard(512, false);
+        for block in [64, 128, 512] {
+            assert_eq!(
+                first_heard(block, false),
+                at_the_bar,
+                "no pickup, blocks of {block}"
+            );
+            // One beat of pickup: the bridge is heard 24,000 frames before the bar.
+            assert_eq!(
+                first_heard(block, true) + 24_000,
+                at_the_bar,
+                "a one-beat pickup, blocks of {block}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_stay_takes_a_change_back_and_holds_the_scene() {
+        // 600 blocks of 512 frames are 307,200 frames: three passes of a one-bar scene and a little more.
+        const BLOCKS: usize = 600;
+        let rate = 48_000u32;
+        let map = Arc::new(
+            TempoMap::new(
+                rate,
+                &[TempoChange::new(0, 120_000)],
+                &[MeterChange::new(0, 4, 4)],
+            )
+            .unwrap(),
+        );
+        let tone = |freq: f32, len: usize| -> Arc<AudioClip> {
+            let buf: Vec<f32> = (0..len)
+                .map(|i| 0.3 * (i as f32 * freq / rate as f32 * std::f32::consts::TAU).sin())
+                .collect();
+            let encoded = qoa::encode_qoa(&[&buf, &buf], rate).unwrap();
+            Arc::new(AudioClip::decode_bytes(&encoded).unwrap())
+        };
+        // Scenes 1 and 2 are one bar (96,000 frames). The bridge from 1 to 2 is two beats (48,000 frames).
+        let mut bank = SegmentBank::default();
+        bank.insert_theme(ThemeId(1), tone(220.0, 96_000));
+        bank.insert_theme(ThemeId(2), tone(330.0, 96_000));
+        bank.insert_bridge(BridgeId(10), tone(440.0, 48_000));
+        let scene = |id: u32| ThemeSpec {
+            id: ThemeId(id),
+            tempo_map: map.clone(),
+            length_ticks: 4 * PPQ,
+            exit_cues: vec![],
+            post_exit_tail_frames: 4_800,
+            default_sync: SyncRule::Grid(Grid::Bar),
+            autonomous: None,
+        };
+        let graph = TransitionGraph::new(
+            ThemeId(1),
+            vec![scene(1), scene(2)],
+            vec![BridgeSpec {
+                id: BridgeId(10),
+                tempo_map: map.clone(),
+                length_ticks: 2 * PPQ,
+                pre_entry_ticks: 0,
+                post_exit_tail_frames: 2_400,
+            }],
+            vec![TransitionEdge {
+                from: ThemeId(1),
+                to: ThemeId(2),
+                sync: None,
+                kind: TransitionKind::Bridge(BridgeId(10)),
+            }],
+            vec![],
+        )
+        .unwrap();
+
+        // Plays the song from its start. `before` runs ahead of every block with the block's number, so what
+        // it asks for is acted on in that block and answered by the time the next one starts.
+        // `authored` makes the player take only the joins the song has.
+        let play = |authored: bool,
+                    before: &dyn Fn(usize, &MinstrelControls)|
+         -> (Vec<f32>, Arc<MinstrelControls>) {
+            let controls = Arc::new(MinstrelControls::default());
+            let proc = MinstrelProcess::new_interactive(
+                graph.clone(),
+                bank.clone(),
+                1,
+                Arc::clone(&controls),
+            )
+            .with_authored_joins_only(authored);
+            let mut offline = Offline::new(rate, 2, 512, Box::new(proc));
+            let mut block = vec![0.0f32; 2 * 512];
+            let mut heard = Vec::with_capacity(BLOCKS * block.len());
+            for number in 0..BLOCKS {
+                before(number, &controls);
+                offline.render(&mut block);
+                heard.extend_from_slice(&block);
+            }
+            (heard, controls)
+        };
+        let answer = |controls: &MinstrelControls| -> (u32, &'static str) {
+            let report = controls.stay_report();
+            (report.serial, report.code.as_str())
+        };
+        let scene_answer = |controls: &MinstrelControls| -> (u32, &'static str) {
+            let report = controls.scene_report();
+            (report.serial, report.code.as_str())
+        };
+
+        // Nothing asked: scene 1 plays round and round.
+        let (alone, quiet) = play(false, &|_number: usize, _controls: &MinstrelControls| {});
+        assert_eq!(answer(&quiet), (0, "NONE"));
+        assert_eq!(scene_answer(&quiet), (0, "NONE"));
+        assert_eq!(quiet.current_theme(), Some(ThemeId(1)));
+        assert!(alone.iter().any(|sample| sample.abs() > 0.1));
+
+        // Scene 2 asked for and nothing else: the bridge at the bar, then scene 2.
+        let (moved, there) = play(false, &|number: usize, controls: &MinstrelControls| {
+            if number == 10 {
+                controls.request_theme(ThemeId(2));
+            }
+        });
+        assert_eq!(there.current_theme(), Some(ThemeId(2)));
+        assert!(moved != alone);
+
+        // Scene 2 asked for and then Stay, in one block: the change is taken back and the pass end held.
+        let (stayed, after) = play(
+            false,
+            &|number: usize, controls: &MinstrelControls| match number {
+                10 => {
+                    assert_eq!(answer(controls), (0, "NONE"));
+                    assert_eq!(controls.current_theme(), Some(ThemeId(1)));
+                    controls.request_theme(ThemeId(2));
+                    controls.request_stay();
+                }
+                11 => {
+                    assert_eq!(answer(controls), (1, "STAY_HELD_CHANGE_CANCELLED"));
+                    assert!(controls.stay_report().code.accepted());
+                    // Asked in one block, each has its own answer: the scene was queued, then the Stay took it back.
+                    assert_eq!(scene_answer(controls), (1, "SCENE_QUEUED"));
+                    assert_eq!(
+                        controls.snapshot(),
+                        ControlSnapshot {
+                            stay: StayReport {
+                                serial: 1,
+                                code: StayCode::HeldChangeCancelled,
+                            },
+                            scene: SceneReport {
+                                serial: 1,
+                                code: SceneCode::Queued,
+                            },
+                            held: true,
+                            current: Some(ThemeId(1)),
+                            pending: None,
+                        }
+                    );
+                    assert!(controls.stay_held());
+                    assert_eq!(controls.pending_change(), None);
+                    controls.request_stay();
+                }
+                12 => {
+                    assert_eq!(answer(controls), (2, "STAY_ALREADY_HELD"));
+                    assert!(!controls.stay_report().code.accepted());
+                    assert!(controls.stay_held());
+                }
+                // Block 200 starts at frame 102,400: the held pass end (96,000) is behind, and this visit's one
+                // Stay is used.
+                200 => {
+                    assert!(!controls.stay_held());
+                    controls.request_stay();
+                }
+                201 => {
+                    assert_eq!(answer(controls), (3, "STAY_SPENT"));
+                    controls.withdraw_stay();
+                }
+                202 => assert_eq!(answer(controls), (4, "STAY_NOT_HELD")),
+                _ => {}
+            },
+        );
+        assert_eq!(answer(&after), (4, "STAY_NOT_HELD"));
+        assert_eq!(after.current_theme(), Some(ThemeId(1)));
+        assert_eq!(after.pending_change(), None);
+        assert!(
+            stayed == alone,
+            "a change that Stay took back must leave no trace in the audio"
+        );
+
+        // Stay with nothing pending, then withdrawn: held, given back, and the audio is the same again.
+        let (withdrawn, after) =
+            play(
+                false,
+                &|number: usize, controls: &MinstrelControls| match number {
+                    10 => controls.request_stay(),
+                    11 => {
+                        assert_eq!(answer(controls), (1, "STAY_HELD"));
+                        assert!(controls.stay_held());
+                        controls.withdraw_stay();
+                    }
+                    12 => {
+                        assert_eq!(answer(controls), (2, "STAY_WITHDRAWN"));
+                        assert!(!controls.stay_held());
+                        controls.request_stay();
+                    }
+                    // The Stay was given back, so it can be used again in the same visit.
+                    13 => assert_eq!(answer(controls), (3, "STAY_HELD")),
+                    _ => {}
+                },
+            );
+        assert_eq!(after.current_theme(), Some(ThemeId(1)));
+        assert!(withdrawn == alone);
+
+        // Stay inside the bridge (frames 96,000 to 144,000) is refused and the transition completes. Scene 2
+        // is a new visit with its own Stay.
+        let (bridged, after) =
+            play(
+                false,
+                &|number: usize, controls: &MinstrelControls| match number {
+                    10 => controls.request_theme(ThemeId(2)),
+                    11 => assert_eq!(controls.pending_change(), Some(ThemeId(2))),
+                    190 => controls.request_stay(),
+                    191 => assert_eq!(answer(controls), (1, "STAY_IN_TRANSITION")),
+                    300 => {
+                        assert_eq!(controls.current_theme(), Some(ThemeId(2)));
+                        controls.request_stay();
+                    }
+                    301 => {
+                        assert_eq!(answer(controls), (2, "STAY_HELD"));
+                        assert!(controls.stay_held());
+                    }
+                    _ => {}
+                },
+            );
+        assert_eq!(after.current_theme(), Some(ThemeId(2)));
+        assert!(bridged == moved);
+
+        // Every scene request is answered, under its own serial. The answers change what is said, never what
+        // is played: this run sounds like the one that only asked for scene 2.
+        let (asked, after) = play(
+            false,
+            &|number: usize, controls: &MinstrelControls| match number {
+                10 => controls.request_theme(ThemeId(2)),
+                11 => {
+                    assert_eq!(scene_answer(controls), (1, "SCENE_QUEUED"));
+                    let now = controls.snapshot();
+                    assert!(now.scene.code.accepted());
+                    assert_eq!(now.current, Some(ThemeId(1)));
+                    assert_eq!(now.pending, Some(ThemeId(2)));
+                    assert!(!now.held);
+                    assert_eq!(answer(controls), (0, "NONE"));
+                    // The scene that is already pending: the same answer again.
+                    controls.request_theme(ThemeId(2));
+                }
+                12 => {
+                    assert_eq!(scene_answer(controls), (2, "SCENE_QUEUED"));
+                    // A scene the song does not have.
+                    controls.request_theme(ThemeId(9));
+                }
+                13 => {
+                    assert_eq!(scene_answer(controls), (3, "SCENE_UNKNOWN"));
+                    assert!(!controls.scene_report().code.accepted());
+                    assert_eq!(controls.pending_change(), Some(ThemeId(2)));
+                }
+                // Inside the bridge (frames 96,000 to 144,000): refused, and the transition completes.
+                190 => controls.request_theme(ThemeId(1)),
+                191 => assert_eq!(scene_answer(controls), (4, "SCENE_IN_TRANSITION")),
+                // In scene 2, asking for scene 2.
+                300 => controls.request_theme(ThemeId(2)),
+                301 => assert_eq!(scene_answer(controls), (5, "SCENE_ALREADY_PLAYING")),
+                _ => {}
+            },
+        );
+        assert_eq!(scene_answer(&after), (5, "SCENE_ALREADY_PLAYING"));
+        assert_eq!(after.current_theme(), Some(ThemeId(2)));
+        assert!(asked == moved);
+
+        // Asking for the scene that plays takes a pending change back and holds nothing: the same audio as
+        // nothing asked.
+        let (kept, after) = play(
+            false,
+            &|number: usize, controls: &MinstrelControls| match number {
+                10 => controls.request_theme(ThemeId(2)),
+                11 => controls.request_theme(ThemeId(1)),
+                12 => {
+                    assert_eq!(scene_answer(controls), (2, "SCENE_CHANGE_CANCELLED"));
+                    assert_eq!(controls.pending_change(), None);
+                    assert!(!controls.stay_held());
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(after.current_theme(), Some(ThemeId(1)));
+        assert!(kept == alone);
+
+        // The song has no join from scene 2 to scene 1. A player that takes authored joins only says so and
+        // stays in scene 2.
+        let (_, after) = play(
+            true,
+            &|number: usize, controls: &MinstrelControls| match number {
+                10 => controls.request_theme(ThemeId(2)),
+                300 => controls.request_theme(ThemeId(1)),
+                301 => {
+                    assert_eq!(scene_answer(controls), (2, "SCENE_NO_JOIN"));
+                    assert_eq!(controls.pending_change(), None);
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(after.current_theme(), Some(ThemeId(2)));
+
+        // Without that setting the pair is crossed with a short fade at scene 2's end (frame 240,000), as before.
+        let (_, after) = play(
+            false,
+            &|number: usize, controls: &MinstrelControls| match number {
+                10 => controls.request_theme(ThemeId(2)),
+                300 => controls.request_theme(ThemeId(1)),
+                301 => {
+                    assert_eq!(scene_answer(controls), (2, "SCENE_QUEUED"));
+                    assert_eq!(controls.pending_change(), Some(ThemeId(1)));
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(after.current_theme(), Some(ThemeId(1)));
+
+        // Paused: what was asked is kept, nothing is answered and no serial moves. The first block after the
+        // resume answers both.
+        let (_, after) = play(
+            false,
+            &|number: usize, controls: &MinstrelControls| match number {
+                10 => {
+                    controls.set_paused(true);
+                    controls.request_stay();
+                    controls.request_theme(ThemeId(9));
+                }
+                11..=20 => {
+                    assert_eq!(answer(controls), (0, "NONE"));
+                    assert_eq!(scene_answer(controls), (0, "NONE"));
+                    assert_eq!(controls.current_theme(), Some(ThemeId(1)));
+                    if number == 20 {
+                        controls.set_paused(false);
+                    }
+                }
+                21 => {
+                    assert_eq!(answer(controls), (1, "STAY_HELD"));
+                    assert_eq!(scene_answer(controls), (1, "SCENE_UNKNOWN"));
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(answer(&after), (1, "STAY_HELD"));
+        assert_eq!(scene_answer(&after), (1, "SCENE_UNKNOWN"));
+
+        // A player that is not playing an interactive song has no scene to ask for or stay in.
+        let controls = Arc::new(MinstrelControls::default());
+        let proc = MinstrelProcess::new_linear(tone(220.0, 4_096), true, Arc::clone(&controls));
+        let mut offline = Offline::new(rate, 2, 512, Box::new(proc));
+        controls.request_stay();
+        controls.request_theme(ThemeId(1));
+        offline.render(&mut vec![0.0f32; 2 * 512]);
+        assert_eq!(answer(&controls), (1, "UNSUPPORTED"));
+        assert_eq!(scene_answer(&controls), (1, "UNSUPPORTED"));
+        assert_eq!(controls.current_theme(), None);
+        assert!(!controls.stay_held());
     }
 }

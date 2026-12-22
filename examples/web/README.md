@@ -11,3 +11,49 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/web
 ```
 
 Then open <http://127.0.0.1:8080/>.
+
+## Scene requests are answered
+
+`{ type: 'theme', id }` is answered once, by the next rendered block:
+`{ type: 'scene', serial, code, held, theme, pending }`. `serial` counts scene answers from 1. `code` is
+`minstrel_engine::SceneCode::number`. The numbers go on from Stay's, so one table serves both.
+
+| `code` | Text | Meaning |
+|---|---|---|
+| 12 | `SCENE_QUEUED` | The change is pending: the scene comes at the playing scene's next boundary. |
+| 13 | `SCENE_CHANGE_CANCELLED` | The scene asked for is the one playing: the pending change was taken back. |
+| 14 | `SCENE_ALREADY_PLAYING` | The scene asked for is the one playing and nothing was pending. |
+| 15 | `SCENE_UNKNOWN` | Refused: the song has no such scene. |
+| 16 | `SCENE_NO_JOIN` | Refused: the song has no join from the scene playing to the one asked for. |
+| 17 | `SCENE_TOO_LATE` | Refused: another scene change is committed. |
+| 18 | `SCENE_IN_TRANSITION` | Refused: a transition is playing. It completes. Known limit: the request is not kept for the scene that follows, so ask again once that scene plays. |
+| 11 | `UNSUPPORTED` | Refused: the player is not playing an interactive song. |
+
+The page does not show these answers yet.
+
+## Stay
+
+The worklet takes two more messages and sends one. The page has no Stay button yet.
+
+| To the worklet | What it does |
+|---|---|
+| `{ type: 'stay' }` | Keeps the scene that is playing at its next boundary. A pending scene change is taken back if its own audio has not begun. |
+| `{ type: 'withdraw-stay' }` | Withdraws a Stay before the boundary it holds. |
+
+Each is answered once, by the next rendered block: `{ type: 'stay', serial, code, held, theme, pending }`. `serial`
+counts answers from 1. `held` says whether a boundary is held, `theme` is the scene playing and `pending` the
+scene a pending change leads to (0 for none). `code` is `minstrel_engine::StayCode::number`:
+
+| `code` | Text | Meaning |
+|---|---|---|
+| 1 | `STAY_HELD` | The scene's next boundary is held: it plays once more from its top. |
+| 2 | `STAY_HELD_CHANGE_CANCELLED` | The pending change was taken back, and the boundary is held. |
+| 3 | `STAY_CHANGE_CANCELLED` | The pending change was taken back. Nothing is held: this visit's Stay was used. |
+| 4 | `STAY_WITHDRAWN` | The held boundary was withdrawn and the Stay given back. |
+| 5 | `STAY_IN_TRANSITION` | Refused: a transition is playing. It completes. |
+| 6 | `STAY_TOO_LATE` | Refused: the change is committed, or the pass has ended. |
+| 7 | `STAY_SPENT` | Refused: this visit's Stay was used on an earlier pass. |
+| 8 | `STAY_ALREADY_HELD` | Refused: the boundary is already held. |
+| 9 | `STAY_NOT_HELD` | Refused: nothing is held to withdraw. |
+| 10 | `STAY_COMMITTED` | Refused: the held boundary has been reached. |
+| 11 | `UNSUPPORTED` | Refused: the player is not playing an interactive song. |
