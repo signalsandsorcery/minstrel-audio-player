@@ -32,4 +32,4 @@ The second phase extends `.sasplay` to multiple songs and stable scene identitie
 
 ## Licence
 
-The [workspace manifest](Cargo.toml) declares GPL-3.0-or-later. The underlying Signals & Sorcery audio components use MIT.
+MIT. See [LICENSE](LICENSE).
