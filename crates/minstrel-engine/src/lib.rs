@@ -20,7 +20,7 @@ use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
 use orrery_time::{Grid, MeterChange, TempoChange, TempoMap};
 use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
-use sas_interactive_contract::{SasplayManifest, SyncMode, TransitionKindSpec};
+use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
 use wayfinder::{
     BridgeId, BridgeSpec, Director, DirectorAction, SegmentRef, SyncRule, ThemeId, ThemeSpec,
