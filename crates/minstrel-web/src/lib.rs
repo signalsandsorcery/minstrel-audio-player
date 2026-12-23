@@ -1,6 +1,9 @@
 //! Zero-bundler `wasm32-unknown-unknown` AudioWorklet exports for Minstrel.
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
+#[cfg(test)]
+mod tests;
+
 use std::cell::RefCell;
 use std::sync::Arc;
 
