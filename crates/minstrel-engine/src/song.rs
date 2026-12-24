@@ -96,16 +96,21 @@ pub fn open_song_with(bytes: &[u8], limits: &Limits) -> Result<PlayableSong, Ref
     }
     let left_out = (0..song.scenes.len()).filter(|scene| !song.order.contains(scene));
     let places: Vec<usize> = song.order.iter().copied().chain(left_out).collect();
+    playable(Arc::new(song), places, 0)
+}
+
+/// A song that begins at a place: its position in `places`.
+fn playable(song: Arc<Song>, places: Vec<usize>, first: usize) -> Result<PlayableSong, Refusal> {
     let mut joins = Joins {
         song: &song,
         ids: BTreeMap::new(),
         clips: Vec::new(),
     };
-    let stop = graph(&mut joins, &places, Ending::Stop)?;
-    let start_over = graph(&mut joins, &places, Ending::StartOver)?;
+    let stop = graph(&mut joins, &places, first, Ending::Stop)?;
+    let start_over = graph(&mut joins, &places, first, Ending::StartOver)?;
     let clips = joins.clips.into();
     Ok(PlayableSong {
-        song: Arc::new(song),
+        song,
         places,
         clips,
         stop,
@@ -139,7 +144,12 @@ impl Joins<'_> {
     }
 }
 
-fn graph(joins: &mut Joins<'_>, places: &[usize], ending: Ending) -> Result<PlaceGraph, Refusal> {
+fn graph(
+    joins: &mut Joins<'_>,
+    places: &[usize],
+    first: usize,
+    ending: Ending,
+) -> Result<PlaceGraph, Refusal> {
     let song = joins.song;
     let mut pairs = Vec::new();
     for (from, &leaves) in places.iter().enumerate() {
@@ -186,9 +196,9 @@ fn graph(joins: &mut Joins<'_>, places: &[usize], ending: Ending) -> Result<Plac
             next: step(place),
         });
     }
-    let entrance = joins.get(None, Some(places[0]));
+    let entrance = joins.get(None, Some(places[first]));
     let silence = song.final_silence_frames as u64;
-    PlaceGraph::new(theme(0), entrance, silence, specs, pairs).map_err(|error| Refusal {
+    PlaceGraph::new(theme(first), entrance, silence, specs, pairs).map_err(|error| Refusal {
         code: None,
         message: format!("the song's joins cannot be played: {error:?}"),
     })
@@ -218,6 +228,19 @@ impl PlayableSong {
     pub fn theme_of_scene(&self, scene: usize) -> Option<ThemeId> {
         let place = self.places.iter().position(|at| *at == scene)?;
         self.theme(place)
+    }
+
+    /// The same song, beginning at a place: with the entrance of its scene, and then on as the arrangement goes. For a
+    /// listener who chooses a scene before the song plays. The audio is shared, so this is cheap, but it asks for memory:
+    /// call it off the audio thread. `None` if there is no such place, or if its entrance leaves
+    /// nothing of its scene to play.
+    ///
+    /// With [`Ending::StartOver`] what follows the last scene is the first of the arrangement, not this one.
+    pub fn starting_at(&self, place: usize) -> Option<PlayableSong> {
+        if place >= self.places.len() {
+            return None;
+        }
+        playable(Arc::clone(&self.song), self.places.clone(), place).ok()
     }
 
     /// How many frames the song lasts with [`Ending::Stop`] when nobody asks for anything, its final silence included.
