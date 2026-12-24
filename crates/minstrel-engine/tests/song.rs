@@ -6,7 +6,8 @@ mod listener;
 use listener::Listener;
 use minstrel_engine::song::{Ending, Limits, PHONE, PlayableSong, open_song, open_song_with};
 use minstrel_engine::{SceneCode, StayCode};
-use runepact_reader::Span;
+use runepact_reader::{Code, Span};
+use serde_json::{Value, json};
 
 const BYTES: &[u8] = include_bytes!("two-scenes.sasplay");
 
@@ -152,4 +153,81 @@ fn a_damaged_song_and_one_over_the_hosts_limits_are_refused() {
     assert!(open_song_with(BYTES, &PHONE).is_ok());
     let refusal = open_song_with(BYTES, &small).unwrap_err();
     assert_eq!(refusal.code.unwrap().as_str(), "SONG_OVER_PLAYER_LIMIT");
+}
+
+/// CRC-32 as ZIP stores it.
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
+/// The song with its two scenes in turn, `steps` of them. The manifest is the archive's first member: it grows, and
+/// everything behind it moves.
+fn with_steps(steps: usize) -> Vec<u8> {
+    const LOCAL: usize = 30 + "manifest.json".len();
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let old = word(BYTES, 18) as usize;
+    let mut manifest: Value = serde_json::from_slice(&BYTES[LOCAL..LOCAL + old]).unwrap();
+    let first = manifest["song"]["arrangement"][0]["instance"].clone();
+    manifest["song"]["arrangement"] = (0..steps)
+        .map(|at| {
+            let instance = if at == 0 {
+                first.clone()
+            } else {
+                json!(format!("step-{at}"))
+            };
+            json!({"instance": instance, "scene": (if at % 2 == 0 { "a" } else { "b" })})
+        })
+        .collect();
+    let manifest = manifest.to_string();
+    let grown = (manifest.len() - old) as u32;
+
+    let end = BYTES.len() - 22;
+    let mut directory = word(BYTES, end + 16) as usize;
+    let mut song = [&BYTES[..LOCAL], manifest.as_bytes(), &BYTES[LOCAL + old..]].concat();
+    let mut put = |at: usize, value: u32| song[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let moved = manifest.len() - old;
+    let sums = |at: usize| {
+        [
+            (at, crc32(manifest.as_bytes())),
+            (at + 4, manifest.len() as u32),
+            (at + 8, manifest.len() as u32),
+        ]
+    };
+    for (at, value) in sums(14).into_iter().chain(sums(directory + moved + 16)) {
+        put(at, value);
+    }
+    put(end + moved + 16, directory as u32 + grown);
+    while directory < end {
+        let offset = word(BYTES, directory + 42);
+        if offset > 0 {
+            put(directory + moved + 42, offset + grown);
+        }
+        directory += 46 + usize::from(BYTES[directory + 28]);
+    }
+    song
+}
+
+/// The longest arrangement the player holds opens and plays on from step to step. A longer one is refused before its
+/// graph is built.
+#[test]
+fn an_arrangement_of_more_steps_than_the_player_holds_is_refused() {
+    let bytes = with_steps(256);
+    let start = std::time::Instant::now();
+    let most = open_song(&bytes).unwrap();
+    println!("256 steps: opened in {:?}", start.elapsed());
+    assert_eq!(most.places().len(), 256);
+    let mut listener = Listener::new(&most, Ending::Stop, 4096);
+    let three = expected(&most, &[0, 1, 0], Some(1), false);
+    listener.hear_to(three.len() / 2);
+    same(&listener.heard, &three);
+    assert!(most.frames() > 255 * 383_520);
+    for steps in [257, 20_000] {
+        let refused = open_song(&with_steps(steps)).unwrap_err();
+        assert_eq!(refused.code, Some(Code::SongOverPlayerLimit), "{refused}");
+        assert!(refused.message.starts_with("steps: "), "{refused}");
+    }
 }
