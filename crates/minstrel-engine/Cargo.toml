@@ -10,10 +10,12 @@ description = "Headless 6-platform audio player engine built on Signals & Sorcer
 
 [dependencies]
 aethergate = { path = "../../../aethergate-audio-platform/crates/aethergate" }
-aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }
 cantrips = { path = "../../../cantrips-audio-dsp/crates/cantrips" }
 orrery-time = "0.4.0"
 procession = { path = "../../../procession-timeline-engine/crates/procession" }
 runepact = { path = "../../../runepact-contract/crates/runepact" }
 scriptorium-codec = { path = "../../../scriptorium-audio-media/crates/scriptorium-codec" }
 wayfinder = { path = "../../../wayfinder-interactive-music/crates/wayfinder" }
+
+[dev-dependencies]
+aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }

@@ -1,0 +1,24 @@
+[package]
+name = "minstrel-android-jni"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+android-jni = ["dep:jni", "dep:aethergate-android", "aethergate-android/native-aaudio"]
+host-verification = ["dep:jni"]
+
+[dependencies]
+aethergate = { path = "../../../aethergate-audio-platform/crates/aethergate" }
+jni = { version = "=0.22.4", optional = true }
+minstrel-engine = { path = "../minstrel-engine" }
+minstrel-native = { path = "../minstrel-native" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+aethergate-android = { path = "../../../aethergate-audio-platform/crates/aethergate-android", optional = true }
