@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use runepact_reader::{Clip, Edge, Song};
+use runepact_reader::{Clip, Code, Edge, Song};
 pub use runepact_reader::{Limits, RATE, Refusal};
 use wayfinder::{
     BridgeId, DirectorAction, FrameJoin, JoinDirector, PlaceGraph, PlaceSpec, SegmentRef, Step,
@@ -45,6 +45,10 @@ pub const fn default_limits() -> Limits {
     }
 }
 
+/// The longest arrangement this player holds, in steps. The director's graph has a join for every pair of steps, so its
+/// memory grows with the square of their number. 256 take a few megabytes. The format's own exporter writes 32 at most.
+const MOST_STEPS: usize = 256;
+
 /// What follows the last scene of the arrangement when nobody asks for anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -81,6 +85,15 @@ pub fn open_song(bytes: &[u8]) -> Result<PlayableSong, Refusal> {
 /// [`open_song`] with a host's own limits.
 pub fn open_song_with(bytes: &[u8], limits: &Limits) -> Result<PlayableSong, Refusal> {
     let song = runepact_reader::open_with(bytes, limits)?;
+    let steps = song.order.len();
+    if steps > MOST_STEPS {
+        return Err(Refusal {
+            code: Some(Code::SongOverPlayerLimit),
+            message: format!(
+                "steps: this song has {steps} steps; this player plays songs of up to {MOST_STEPS}"
+            ),
+        });
+    }
     let left_out = (0..song.scenes.len()).filter(|scene| !song.order.contains(scene));
     let places: Vec<usize> = song.order.iter().copied().chain(left_out).collect();
     let mut joins = Joins {
