@@ -105,6 +105,29 @@ fn a_scene_asked_for_comes_through_its_own_join() {
 }
 
 #[test]
+fn a_song_begins_at_the_place_that_is_chosen() {
+    let song = song();
+    // The entrance of the second scene, which the arrangement never plays, and the scene from there on.
+    let second = song.starting_at(1).unwrap();
+    let whole = expected(&song, &[1], None, true);
+    assert_eq!(second.frames(), whole.len() as u64 / 2);
+    let mut listener = Listener::new(&second, Ending::Stop, 128);
+    listener.hear_to(whole.len() / 2);
+    same(&listener.heard, &whole);
+    assert!(listener.controls.is_finished());
+
+    // Round and round it goes on as the arrangement does, from its first scene.
+    let mut listener = Listener::new(&second, Ending::StartOver, 128);
+    let round = expected(&song, &[1, 0, 1, 0], Some(1), false);
+    listener.hear_to(round.len() / 2);
+    same(&listener.heard, &round);
+
+    // The first place is the song as it was, and there is no third.
+    assert_eq!(second.starting_at(0).unwrap().frames(), song.frames());
+    assert!(song.starting_at(2).is_none());
+}
+
+#[test]
 fn stay_repeats_the_artists_passage_once() {
     let song = song();
     let stay = song.song().stay.clone().unwrap();
