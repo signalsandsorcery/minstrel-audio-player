@@ -5,6 +5,7 @@ version = 4
 [[package]]
 name = "aethergate"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=c4f238d8e80e7123da00df44edc0808b1e9fbd6f#c4f238d8e80e7123da00df44edc0808b1e9fbd6f"
 dependencies = [
  "runecraft-core",
 ]
@@ -12,6 +13,7 @@ dependencies = [
 [[package]]
 name = "aethergate-android"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=c4f238d8e80e7123da00df44edc0808b1e9fbd6f#c4f238d8e80e7123da00df44edc0808b1e9fbd6f"
 dependencies = [
  "aethergate",
  "ndk-sys",
@@ -20,6 +22,7 @@ dependencies = [
 [[package]]
 name = "aethergate-web"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=c4f238d8e80e7123da00df44edc0808b1e9fbd6f#c4f238d8e80e7123da00df44edc0808b1e9fbd6f"
 dependencies = [
  "aethergate",
 ]
@@ -63,6 +66,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "cantrips"
 version = "0.5.0"
+source = "git+https://github.com/signalsandsorcery/cantrips-audio-dsp?rev=a3bfe54713906ad00043d6c82095a44d9afda2c8#a3bfe54713906ad00043d6c82095a44d9afda2c8"
 dependencies = [
  "libm",
 ]
@@ -432,6 +436,7 @@ dependencies = [
 [[package]]
 name = "procession"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/procession-timeline-engine?rev=8e005f82209ea6bf1a75ba081ecdfa0a90239bf8#8e005f82209ea6bf1a75ba081ecdfa0a90239bf8"
 dependencies = [
  "orrery-time",
 ]
@@ -492,6 +497,7 @@ dependencies = [
 [[package]]
 name = "runepact"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=a53fafe685cb7b8010ef38f800b3dc2e1142e951#a53fafe685cb7b8010ef38f800b3dc2e1142e951"
 dependencies = [
  "serde",
  "serde_json",
@@ -500,6 +506,7 @@ dependencies = [
 [[package]]
 name = "runepact-reader"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=a53fafe685cb7b8010ef38f800b3dc2e1142e951#a53fafe685cb7b8010ef38f800b3dc2e1142e951"
 dependencies = [
  "scriptorium-flac",
  "serde_json",
@@ -539,10 +546,12 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 [[package]]
 name = "scriptorium-codec"
 version = "0.3.0"
+source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=e15064b7020c3aa3b624d60948500ee4cf1c130a#e15064b7020c3aa3b624d60948500ee4cf1c130a"
 
 [[package]]
 name = "scriptorium-flac"
 version = "0.3.0"
+source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=a995297530bf9ac4665e9e2530d6774d9ee6bc4c#a995297530bf9ac4665e9e2530d6774d9ee6bc4c"
 
 [[package]]
 name = "semver"
@@ -820,6 +829,7 @@ dependencies = [
 [[package]]
 name = "wayfinder"
 version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/wayfinder-interactive-music?rev=e45723a371c46532e8cd04c5c0d85a65e31d7172#e45723a371c46532e8cd04c5c0d85a65e31d7172"
 dependencies = [
  "orrery-time",
 ]

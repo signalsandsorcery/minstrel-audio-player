@@ -7,10 +7,6 @@
 #
 # To move a sibling, change its commit here in the same pull request that needs the newer code, and run
 # `cargo update -p <crate>` if the sibling's own dependencies changed.
-
-aethergate-audio-platform c4f238d8e80e7123da00df44edc0808b1e9fbd6f
-cantrips-audio-dsp a3bfe54713906ad00043d6c82095a44d9afda2c8
-procession-timeline-engine 8e005f82209ea6bf1a75ba081ecdfa0a90239bf8
-runepact-contract 63831d690bcae211584a8bdfa851111c539e8369
-scriptorium-audio-media e15064b7020c3aa3b624d60948500ee4cf1c130a
-wayfinder-interactive-music e45723a371c46532e8cd04c5c0d85a65e31d7172
+#
+# None at present. The siblings are git dependencies, by commit, in `[workspace.dependencies]` of Cargo.toml, so this
+# repository builds alone.

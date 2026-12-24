@@ -12,9 +12,9 @@ name = "minstrel"
 path = "src/main.rs"
 
 [dependencies]
-aethergate = { path = "../../../aethergate-audio-platform/crates/aethergate" }
+aethergate.workspace = true
 minstrel-engine = { path = "../minstrel-engine" }
-runepact = { path = "../../../runepact-contract/crates/runepact" }
+runepact.workspace = true
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"

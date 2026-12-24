@@ -9,17 +9,17 @@ publish.workspace = true
 description = "Headless 6-platform audio player engine built on Signals & Sorcery Rust components (Simple -> Multi-Stem -> Nonlinear Interactive)."
 
 [dependencies]
-aethergate = { path = "../../../aethergate-audio-platform/crates/aethergate" }
-cantrips = { path = "../../../cantrips-audio-dsp/crates/cantrips" }
+aethergate.workspace = true
+cantrips.workspace = true
 orrery-time = "0.4.0"
-procession = { path = "../../../procession-timeline-engine/crates/procession" }
-runepact = { path = "../../../runepact-contract/crates/runepact" }
-runepact-reader = { path = "../../../runepact-contract/crates/runepact-reader" }
-scriptorium-codec = { path = "../../../scriptorium-audio-media/crates/scriptorium-codec" }
-wayfinder = { path = "../../../wayfinder-interactive-music/crates/wayfinder" }
+procession.workspace = true
+runepact.workspace = true
+runepact-reader.workspace = true
+scriptorium-codec.workspace = true
+wayfinder.workspace = true
 
 [dev-dependencies]
-aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }
+aethergate-web.workspace = true
 runecraft-rt = "0.4.1"
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
