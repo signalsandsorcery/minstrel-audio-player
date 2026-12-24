@@ -14,8 +14,12 @@ cantrips = { path = "../../../cantrips-audio-dsp/crates/cantrips" }
 orrery-time = "0.4.0"
 procession = { path = "../../../procession-timeline-engine/crates/procession" }
 runepact = { path = "../../../runepact-contract/crates/runepact" }
+runepact-reader = { path = "../../../runepact-contract/crates/runepact-reader" }
 scriptorium-codec = { path = "../../../scriptorium-audio-media/crates/scriptorium-codec" }
 wayfinder = { path = "../../../wayfinder-interactive-music/crates/wayfinder" }
 
 [dev-dependencies]
 aethergate-web = { path = "../../../aethergate-audio-platform/crates/aethergate-web" }
+runecraft-rt = "0.4.1"
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"

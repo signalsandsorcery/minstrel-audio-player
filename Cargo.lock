@@ -339,8 +339,12 @@ dependencies = [
  "cantrips",
  "orrery-time",
  "procession",
+ "runecraft-rt",
  "runepact",
+ "runepact-reader",
  "scriptorium-codec",
+ "serde_json",
+ "sha2",
  "wayfinder",
 ]
 
@@ -474,11 +478,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "runecraft-rt"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "443a0020fd232c9f32f3760109232be4673f1229c6fc1fe461eb72bfb95938c3"
+dependencies = [
+ "libc",
+ "loom",
+ "runecraft-core",
+ "windows-sys",
+]
+
+[[package]]
 name = "runepact"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "runepact-reader"
+version = "0.1.0"
+dependencies = [
+ "scriptorium-flac",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -513,6 +538,10 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scriptorium-codec"
+version = "0.3.0"
+
+[[package]]
+name = "scriptorium-flac"
 version = "0.3.0"
 
 [[package]]

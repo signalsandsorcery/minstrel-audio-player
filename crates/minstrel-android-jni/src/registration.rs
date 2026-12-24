@@ -18,7 +18,7 @@ use minstrel_native::{
     android::{AndroidFocus, AndroidMinstrelSession, AndroidOpenError, AndroidStreamError},
 };
 
-const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: usize = minstrel_engine::song::PHONE.stored_bytes as usize;
 
 #[repr(i32)]
 enum Status {

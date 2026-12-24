@@ -4,8 +4,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use aethergate::Offline;
+use minstrel_engine::song::Ending;
 use minstrel_native::{OpenError, RATE, SongOwner};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn execute() -> Result<(), OpenError> {
     let mut args = std::env::args_os().skip(1);
@@ -26,22 +28,37 @@ fn execute() -> Result<(), OpenError> {
     }
 }
 
+/// Plays the whole song with no device, from its entrance to the end of its final silence, and says what was heard.
+/// `pcm_sha256` is the hash of the output as interleaved 16-bit little-endian samples, to compare with other players.
 fn render(path: &Path) -> Result<(), OpenError> {
     let mut owner = SongOwner::default();
-    owner.open(path)?;
+    owner.open_with(path, Ending::Stop)?;
     let song = owner.current.expect("successful open installs a song");
     let mut offline = Offline::new(RATE, 2, 128, Box::new(song.bundle.process));
     let mut buf = [0.0f32; 256];
     let mut peak = 0.0f32;
-    for _ in 0..RATE / 128 {
-        offline.render(&mut buf);
-        peak = buf
-            .iter()
-            .fold(peak, |value, sample| value.max(sample.abs()));
+    let mut digest = Sha256::new();
+    // One second of a song that never ends by itself.
+    let frames = song.frames.unwrap_or(u64::from(RATE));
+    let mut left = frames;
+    while left > 0 {
+        let count = left.min(128);
+        let block = &mut buf[..count as usize * 2];
+        offline.render(block);
+        for sample in block {
+            peak = peak.max(sample.abs());
+            digest.update(((*sample * 32_768.0).round() as i16).to_le_bytes());
+        }
+        left -= count;
     }
+    let digest: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     println!(
         "{}",
-        json!({"status":"offline_rendered", "rate_hz": RATE, "frames": RATE, "channels": 2, "peak": peak})
+        json!({"status":"offline_rendered", "rate_hz": RATE, "frames": frames, "channels": 2, "peak": peak, "pcm_sha256": digest})
     );
     Ok(())
 }

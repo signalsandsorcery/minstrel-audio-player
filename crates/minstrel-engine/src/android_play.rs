@@ -16,7 +16,7 @@ pub const ANDROID_MIN_SDK: u32 = 26;
 pub const ANDROID_TARGET_SDK: u32 = 36;
 
 /// Maximum bounded size (64 MiB) accepted when materializing a SAF `content://` `.sasplay` snapshot.
-pub const MAX_SAF_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SAF_SNAPSHOT_BYTES: u64 = crate::song::PHONE.stored_bytes;
 
 /// Google Play App Signing model for the Android release candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,7 +10,8 @@ use minstrel_engine::android_play::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{MAX_ARCHIVE, OpenError, PreparedSong, prepare_song};
+use crate::{OpenError, PreparedSong, prepare_song};
+use minstrel_engine::song::Ending;
 
 #[derive(Debug)]
 pub enum AndroidOpenError {
@@ -135,9 +136,6 @@ impl AndroidMinstrelSession {
     ) -> Result<PreparedAndroidSong, AndroidOpenError> {
         let metadata =
             validate_saf_snapshot_request(request).map_err(AndroidOpenError::Metadata)?;
-        if metadata.byte_len > MAX_ARCHIVE {
-            return Err(AndroidOpenError::ByteLength);
-        }
         let mut body = Vec::new();
         provider
             .take(metadata.byte_len + 1)
@@ -149,7 +147,7 @@ impl AndroidMinstrelSession {
         if format!("{:x}", Sha256::digest(&body)) != metadata.sha256_hex {
             return Err(AndroidOpenError::ByteDigest);
         }
-        let song = prepare_song(body).map_err(AndroidOpenError::Package)?;
+        let song = prepare_song(body, Ending::StartOver).map_err(AndroidOpenError::Package)?;
         Ok(PreparedAndroidSong {
             previous_owner: self.generation(),
             metadata,
