@@ -8,6 +8,7 @@
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
 pub mod android_play;
+pub mod song;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,7 +27,8 @@ use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
 use wayfinder::{
     BridgeId, BridgeSpec, Director, DirectorAction, RequestAccepted, RequestRefusal, SegmentRef,
-    StayRefusal, SyncRule, ThemeId, ThemeSpec, TransitionEdge, TransitionGraph, TransitionKind,
+    StayAccepted, StayRefusal, SyncRule, ThemeId, ThemeSpec, TransitionEdge, TransitionGraph,
+    TransitionKind,
 };
 
 /// No Stay command is waiting.
@@ -122,6 +124,23 @@ impl StayCode {
                 | StayCode::ChangeCancelled
                 | StayCode::Withdrawn
         )
+    }
+
+    /// What a Stay did.
+    fn from_stay(answer: Result<StayAccepted, StayRefusal>) -> Self {
+        match answer {
+            Ok(done) => match (done.cancelled, done.held_boundary) {
+                (Some(_), Some(_)) => StayCode::HeldChangeCancelled,
+                (Some(_), None) => StayCode::ChangeCancelled,
+                (None, _) => StayCode::Held,
+            },
+            Err(refusal) => StayCode::from_refusal(refusal),
+        }
+    }
+
+    /// What a withdrawal did.
+    fn from_withdrawal(answer: Result<u64, StayRefusal>) -> Self {
+        answer.map_or_else(StayCode::from_refusal, |_| StayCode::Withdrawn)
     }
 
     fn from_refusal(refusal: StayRefusal) -> Self {
@@ -391,6 +410,10 @@ pub struct MinstrelControls {
     paused: AtomicBool,
     /// Pending interactive transition target (`u32::MAX` = none).
     pending_theme: AtomicU32,
+    /// Whether the end of the song was asked for and the audio thread has not seen it yet.
+    finish: AtomicBool,
+    /// Whether a [`song`] has ended.
+    finished: AtomicBool,
     /// A Stay or a withdrawal waiting for the audio thread (`STAY_NONE` = none).
     stay_command: AtomicU32,
     /// Guards the five report values below: even while they are whole, odd while the audio thread writes them.
@@ -415,6 +438,8 @@ impl Default for MinstrelControls {
             gain_db_bits: AtomicU32::new(0.0f32.to_bits()),
             paused: AtomicBool::new(false),
             pending_theme: AtomicU32::new(u32::MAX),
+            finish: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             stay_command: AtomicU32::new(STAY_NONE),
             report_guard: AtomicU32::new(0),
             stay_report: AtomicU32::new(0),
@@ -428,7 +453,8 @@ impl Default for MinstrelControls {
 }
 
 impl MinstrelControls {
-    /// Sets master output gain in decibels (`-100.0..=12.0`).
+    /// Sets master output gain in decibels (`-100.0..=12.0`). A [`song`] is finished audio: it can be turned down, but
+    /// above 0 dB it plays at its own level.
     pub fn set_gain_db(&self, db: f32) {
         self.gain_db_bits.store(db.to_bits(), Ordering::Relaxed);
     }
@@ -447,6 +473,18 @@ impl MinstrelControls {
     /// that plays. (`ThemeId(u32::MAX)` is the empty request: it asks for nothing and is not answered.)
     pub fn request_theme(&self, theme: ThemeId) {
         self.pending_theme.store(theme.0, Ordering::Release);
+    }
+
+    /// Asks a [`song`] to end: it leaves the scene that sounds through its exit, then come the final silence and
+    /// [`MinstrelControls::is_finished`]. It is answered like [`MinstrelControls::request_theme`], and a scene
+    /// asked for in a later block takes it back.
+    pub fn request_finish(&self) {
+        self.finish.store(true, Ordering::Release);
+    }
+
+    /// Whether a [`song`] has ended, its final silence included.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
 
     /// Stay: keep the scene that is playing at its next boundary.
@@ -716,6 +754,7 @@ enum EngineMode {
         block_events: Vec<(u32, ProcessionBody)>,
         frame_cursor: u64,
     },
+    Song(Box<song::SongPlayer>),
 }
 
 /// Optional master FX chain (`Cantrips` `Biquad` EQ/filter + `StereoDelay`) applied before the master limiter.
@@ -742,6 +781,21 @@ pub struct MinstrelProcess {
 }
 
 impl MinstrelProcess {
+    pub(crate) fn with_mode(mode: EngineMode, controls: Arc<MinstrelControls>) -> Self {
+        Self {
+            mode,
+            controls,
+            fx_config: MasterFxConfig::default(),
+            eq_l: None,
+            eq_r: None,
+            delay: None,
+            gain: None,
+            limiter: None,
+            scratch_l: Vec::new(),
+            scratch_r: Vec::new(),
+        }
+    }
+
     /// Creates a Stage 1 simple audio player process.
     pub fn new_linear(
         clip: Arc<AudioClip>,
@@ -1130,7 +1184,10 @@ impl Process for MinstrelProcess {
         r.fill(0.0);
 
         // Only an interactive song has scenes to ask for or stay in: every other mode answers at once.
-        if !matches!(self.mode, EngineMode::Interactive { .. }) {
+        if !matches!(
+            self.mode,
+            EngineMode::Interactive { .. } | EngineMode::Song(_)
+        ) {
             let stay = (self.controls.stay_command.swap(STAY_NONE, Ordering::AcqRel) != STAY_NONE)
                 .then_some(StayCode::Unsupported);
             let scene = (self.controls.pending_theme.swap(u32::MAX, Ordering::AcqRel) != u32::MAX)
@@ -1212,18 +1269,10 @@ impl Process for MinstrelProcess {
                 let stay_answer = match self.controls.stay_command.swap(STAY_NONE, Ordering::AcqRel)
                 {
                     STAY_NONE => None,
-                    STAY_REQUEST => Some(match director.stay(*frame_cursor) {
-                        Ok(done) => match (done.cancelled, done.held_boundary) {
-                            (Some(_), Some(_)) => StayCode::HeldChangeCancelled,
-                            (Some(_), None) => StayCode::ChangeCancelled,
-                            (None, _) => StayCode::Held,
-                        },
-                        Err(refusal) => StayCode::from_refusal(refusal),
-                    }),
-                    _ => Some(match director.withdraw_stay(*frame_cursor) {
-                        Ok(_) => StayCode::Withdrawn,
-                        Err(refusal) => StayCode::from_refusal(refusal),
-                    }),
+                    STAY_REQUEST => Some(StayCode::from_stay(director.stay(*frame_cursor))),
+                    _ => Some(StayCode::from_withdrawal(
+                        director.withdraw_stay(*frame_cursor),
+                    )),
                 };
                 actions.clear();
                 let block_end = *frame_cursor + frames as u64;
@@ -1386,6 +1435,7 @@ impl Process for MinstrelProcess {
                 }
                 *frame_cursor += frames as u64;
             }
+            EngineMode::Song(player) => player.render(l, r, &self.controls),
         }
 
         if let Some(eq_l) = &mut self.eq_l {
@@ -1402,12 +1452,17 @@ impl Process for MinstrelProcess {
             }
         }
 
-        let gain_db = f32::from_bits(self.controls.gain_db_bits.load(Ordering::Relaxed));
+        // A song is finished audio. It is never turned up, so it needs no limiter, and at 0 dB every sample stays as it is.
+        let finished_audio = matches!(self.mode, EngineMode::Song(_));
+        let mut gain_db = f32::from_bits(self.controls.gain_db_bits.load(Ordering::Relaxed));
+        if finished_audio {
+            gain_db = gain_db.min(0.0);
+        }
         if let Some(gain) = &mut self.gain {
             gain.set_level_db(gain_db);
             let _ = gain.process(&mut [l, r]);
         }
-        if let Some(limiter) = &mut self.limiter {
+        if let Some(limiter) = self.limiter.as_mut().filter(|_| !finished_audio) {
             let _ = limiter.process(&mut [l, r]);
         }
 

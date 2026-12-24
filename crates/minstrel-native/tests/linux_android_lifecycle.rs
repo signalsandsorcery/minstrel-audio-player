@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use minstrel_engine::android_play::{
-    AndroidSafRejectReason, AndroidSafSnapshotRequest, validate_saf_snapshot_request,
+    AndroidSafRejectReason, AndroidSafSnapshotRequest, MAX_SAF_SNAPSHOT_BYTES,
+    validate_saf_snapshot_request,
 };
 use minstrel_native::android::{
     AndroidFocus, AndroidMinstrelSession, AndroidOpenError, AndroidPlaybackLifecycle as State,
@@ -145,10 +146,12 @@ fn provider_read_is_bounded_and_rehashes_the_bytes() {
     ));
     assert_eq!(reader.read, 0);
     request.expected_sha256_hex = None;
-    request.reported_bytes = 16 * 1024 * 1024 + 1;
+    request.reported_bytes = MAX_SAF_SNAPSHOT_BYTES + 1;
     assert!(matches!(
         session.prepare(&request, &mut reader),
-        Err(AndroidOpenError::ByteLength)
+        Err(AndroidOpenError::Metadata(
+            AndroidSafRejectReason::ExceedsMaxBytes { .. }
+        ))
     ));
     assert_eq!(reader.read, 0);
     request.reported_bytes = 3;
