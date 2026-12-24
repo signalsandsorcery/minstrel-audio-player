@@ -7,6 +7,8 @@
 #![deny(missing_docs)]
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
+pub mod android_play;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use cantrips::delay::{DelayConfig, StereoDelay};
 use cantrips::gain::{Gain, GainConfig};
 use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
-use orrery_time::{Grid, MeterChange, TempoChange, TempoMap};
+use orrery_time::{Grid, MAX_TICKS, MeterChange, PPQ, TempoChange, TempoMap};
 use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
 use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::{decode as decode_wav_aiff, qoa};
@@ -284,6 +286,8 @@ pub enum PlayerError {
     EmptyAudio,
     /// Invalid `.sasplay` interactive manifest or transition graph.
     Contract(String),
+    /// A declared source timebase cannot represent this manifest on the runtime grid.
+    Timebase(String),
 }
 
 impl fmt::Display for PlayerError {
@@ -292,6 +296,7 @@ impl fmt::Display for PlayerError {
             PlayerError::Decode(msg) => write!(f, "audio decode error: {msg}"),
             PlayerError::EmptyAudio => write!(f, "audio clip has no frames or channels"),
             PlayerError::Contract(msg) => write!(f, "interactive contract error: {msg}"),
+            PlayerError::Timebase(msg) => write!(f, "interactive timebase error: {msg}"),
         }
     }
 }
@@ -877,10 +882,36 @@ impl MinstrelProcess {
         rate: u32,
         seed: u64,
         controls: Arc<MinstrelControls>,
+        load_asset: impl FnMut(&str) -> Result<Arc<AudioClip>, PlayerError>,
+    ) -> Result<SasplayBundle, PlayerError> {
+        Self::from_sasplay_manifest_with_ppq(
+            manifest_json,
+            PPQ as u32,
+            rate,
+            seed,
+            controls,
+            load_asset,
+        )
+    }
+
+    /// Loads a validated manifest with the source ticks-per-quarter declared by the caller.
+    ///
+    /// Use this entry when the file or an independently verified admission record supplies
+    /// the timebase. Frame-valued fields retain their original units. Tick positions must
+    /// convert exactly to the runtime grid and fit its supported tick range.
+    pub fn from_sasplay_manifest_with_ppq(
+        manifest_json: &str,
+        source_ppq: u32,
+        rate: u32,
+        seed: u64,
+        controls: Arc<MinstrelControls>,
         mut load_asset: impl FnMut(&str) -> Result<Arc<AudioClip>, PlayerError>,
     ) -> Result<SasplayBundle, PlayerError> {
-        let manifest = SasplayManifest::parse_and_validate(manifest_json)
+        let mut manifest = SasplayManifest::parse_and_validate(manifest_json)
             .map_err(|e| PlayerError::Contract(e.to_string()))?;
+        let source_ppq = std::num::NonZeroU32::new(source_ppq)
+            .ok_or_else(|| PlayerError::Timebase("source PPQ must be positive".into()))?;
+        normalize_manifest_ticks(&mut manifest, source_ppq)?;
 
         let mut theme_ids = BTreeMap::new();
         for (idx, name) in manifest.themes.keys().enumerate() {
@@ -922,7 +953,7 @@ impl MinstrelProcess {
                 id,
                 tempo_map: map,
                 length_ticks: spec.length_ticks as i64,
-                exit_cues: spec.exit_cues.iter().map(|&t| t as i64).collect(),
+                exit_cues: spec.exit_cues.iter().map(|&tick| tick as i64).collect(),
                 post_exit_tail_frames: spec.post_exit_tail_frames,
                 default_sync: map_sync_mode(spec.default_sync),
                 autonomous: None,
@@ -978,10 +1009,54 @@ impl MinstrelProcess {
 
 /// Loaded `.sasplay` interactive bundle with resolved [`ThemeId`]s for triggering transitions.
 pub struct SasplayBundle {
-    /// Interactive audio process ready for [`aethergate`] or [`aethergate_web`].
+    /// Interactive audio process ready for [`aethergate`] or `aethergate-web`.
     pub process: MinstrelProcess,
     /// Mapping from manifest theme keys to numeric [`ThemeId`]s.
     pub theme_ids: BTreeMap<String, ThemeId>,
+}
+
+fn normalize_manifest_ticks(
+    manifest: &mut SasplayManifest,
+    source_ppq: std::num::NonZeroU32,
+) -> Result<(), PlayerError> {
+    for theme in manifest.themes.values_mut() {
+        theme.length_ticks = runtime_ticks("theme lengthTicks", theme.length_ticks, source_ppq)?;
+        for tick in &mut theme.exit_cues {
+            *tick = runtime_ticks("exitCues", *tick, source_ppq)?;
+        }
+    }
+    for edge in &mut manifest.transitions {
+        if edge.kind == TransitionKindSpec::Bridge {
+            if let Some(length) = &mut edge.length_ticks {
+                *length = runtime_ticks("bridge lengthTicks", *length, source_ppq)?;
+            }
+            edge.pre_entry_ticks =
+                runtime_ticks("preEntryTicks", edge.pre_entry_ticks, source_ppq)?;
+        }
+    }
+    Ok(())
+}
+
+fn runtime_ticks(
+    field: &'static str,
+    source_ticks: u64,
+    source_ppq: std::num::NonZeroU32,
+) -> Result<u64, PlayerError> {
+    let scaled = u128::from(source_ticks) * PPQ as u128;
+    let divisor = u128::from(source_ppq.get());
+    if !scaled.is_multiple_of(divisor) {
+        return Err(PlayerError::Timebase(format!(
+            "{field}: {source_ticks} ticks at {source_ppq} PPQ are inexact"
+        )));
+    }
+    let ticks = i64::try_from(scaled / divisor)
+        .map_err(|_| PlayerError::Timebase(format!("{field}: converted ticks exceed i64")))?;
+    if ticks > MAX_TICKS {
+        return Err(PlayerError::Timebase(format!(
+            "{field}: converted ticks exceed the tempo-map range"
+        )));
+    }
+    Ok(ticks as u64)
 }
 
 fn map_sync_mode(mode: SyncMode) -> SyncRule {

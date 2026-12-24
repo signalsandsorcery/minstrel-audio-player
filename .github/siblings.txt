@@ -1,0 +1,16 @@
+# The sibling repositories this one builds against, one per line:
+#
+#   <repository under github.com/signalsandsorcery> <full 40-character commit>
+#
+# CI checks each one out beside this repository at exactly that commit (.github/siblings.sh). A path dependency on a
+# sibling with no line here fails CI: a sibling never floats on its main branch.
+#
+# To move a sibling, change its commit here in the same pull request that needs the newer code, and run
+# `cargo update -p <crate>` if the sibling's own dependencies changed.
+
+aethergate-audio-platform c4f238d8e80e7123da00df44edc0808b1e9fbd6f
+cantrips-audio-dsp a3bfe54713906ad00043d6c82095a44d9afda2c8
+procession-timeline-engine 8e005f82209ea6bf1a75ba081ecdfa0a90239bf8
+runepact-contract 1382b01c008dffcad8adc40e4d7d5fd0a969cd1a
+scriptorium-audio-media 07888ffaa976aed247f4312269fa446d4f2ce55f
+wayfinder-interactive-music 7c81916a229d285c95b88c9a754398bea2387259
