@@ -164,24 +164,14 @@ fn crc32(bytes: &[u8]) -> u32 {
     })
 }
 
-/// The song with its two scenes in turn, `steps` of them. The manifest is the archive's first member: it grows, and
-/// everything behind it moves.
-fn with_steps(steps: usize) -> Vec<u8> {
+/// The song with its manifest changed. The manifest is the archive's first member: it grows, and everything behind it
+/// moves.
+fn edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
     const LOCAL: usize = 30 + "manifest.json".len();
     let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let old = word(BYTES, 18) as usize;
     let mut manifest: Value = serde_json::from_slice(&BYTES[LOCAL..LOCAL + old]).unwrap();
-    let first = manifest["song"]["arrangement"][0]["instance"].clone();
-    manifest["song"]["arrangement"] = (0..steps)
-        .map(|at| {
-            let instance = if at == 0 {
-                first.clone()
-            } else {
-                json!(format!("step-{at}"))
-            };
-            json!({"instance": instance, "scene": (if at % 2 == 0 { "a" } else { "b" })})
-        })
-        .collect();
+    edit(&mut manifest);
     let manifest = manifest.to_string();
     let grown = (manifest.len() - old) as u32;
 
@@ -211,6 +201,23 @@ fn with_steps(steps: usize) -> Vec<u8> {
     song
 }
 
+/// The song with its two scenes in turn, `steps` of them.
+fn with_steps(steps: usize) -> Vec<u8> {
+    edited(|manifest| {
+        let first = manifest["song"]["arrangement"][0]["instance"].clone();
+        manifest["song"]["arrangement"] = (0..steps)
+            .map(|at| {
+                let instance = if at == 0 {
+                    first.clone()
+                } else {
+                    json!(format!("step-{at}"))
+                };
+                json!({"instance": instance, "scene": (if at % 2 == 0 { "a" } else { "b" })})
+            })
+            .collect();
+    })
+}
+
 /// The longest arrangement the player holds opens and plays on from step to step. A longer one is refused before its
 /// graph is built.
 #[test]
@@ -229,5 +236,49 @@ fn an_arrangement_of_more_steps_than_the_player_holds_is_refused() {
         let refused = open_song(&with_steps(steps)).unwrap_err();
         assert_eq!(refused.code, Some(Code::SongOverPlayerLimit), "{refused}");
         assert!(refused.message.starts_with("steps: "), "{refused}");
+    }
+}
+
+/// The first scene twice and then the second. The first scene meets itself at frame 288,000 and goes on to the second at
+/// 383,520, so it plays on past the place where a Stay could take it back.
+#[test]
+fn a_stay_pressed_after_the_place_to_go_round_is_too_late_and_the_song_plays_on() {
+    let bytes = edited(|manifest| {
+        let song = manifest["song"]["arrangement"].as_array_mut().unwrap();
+        song.insert(1, json!({"instance": "again", "scene": "a"}));
+        let treatments = manifest["edits"]["treatments"].as_array_mut().unwrap();
+        let mut round = treatments
+            .iter()
+            .find(|t| t["overlapAsset"] == "b-to-a")
+            .unwrap()
+            .clone();
+        round["from"]["sceneId"] = json!("a");
+        round["sourceAsset"] = json!("clip-a");
+        round["sourceTrim"] = json!([288_000, 384_000]);
+        round["destinationTrim"] = json!([0, 96_000]);
+        // Eight seconds of the other scene, because a join is at least as long as what it takes from its scenes.
+        round["overlapAsset"] = json!("clip-b");
+        treatments.push(round);
+    });
+    let song = open_song(&bytes).unwrap();
+    let whole = expected(&song, &[0, 0, 1], None, true);
+    let first = expected(&song, &[0], Some(0), false).len() / 2;
+    // The second visit has no passage of the artist's, so its Stay takes the way round.
+    let round = 384_000 + 288_000 - 96_000;
+    for (press, answer) in [
+        (first + round - 20_000, StayCode::Held),
+        (first + round + 20_000, StayCode::TooLate),
+    ] {
+        let mut listener = Listener::new(&song, Ending::Stop, 128);
+        listener.hear_to(press);
+        listener.controls.request_stay();
+        listener.hear_to(press + 256);
+        assert_eq!(listener.controls.stay_report().code, answer);
+        let expected = match answer {
+            StayCode::Held => expected(&song, &[0, 0, 0, 1], None, true),
+            _ => whole.clone(),
+        };
+        listener.hear_to(expected.len() / 2);
+        same(&listener.heard, &expected);
     }
 }
