@@ -20,4 +20,4 @@ cargo test --workspace
 
 This repository has no CI yet, so run them yourself before you push.
 
-The manifests use sibling repositories by path. Clone these beside this one, under their GitHub names: `aethergate-audio-platform`, `cantrips-audio-dsp`, `procession-timeline-engine`, `runepact-contract`, `scriptorium-audio-media` and `wayfinder-interactive-music`. There is no lockfile here, so do not add `--locked`.
+The sibling components are named by their commits in one place, `[workspace.dependencies]` in `Cargo.toml`, so this repository builds alone. All crates of one sibling take the same commit. The lockfile is in the repository: use `--locked`.

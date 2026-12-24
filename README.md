@@ -16,7 +16,7 @@ Minstrel combines Signals & Sorcery audio libraries in a Rust player. The projec
 
 ## Before building
 
-The [engine manifest](crates/minstrel-engine/Cargo.toml) uses relative paths to sibling repositories. Keep Aethergate, Cantrips, Procession, Scriptorium, Wayfinder and the interactive contract beside this checkout under their GitHub repository names. The manifest pins no revisions: it builds with whatever is checked out beside it. See the [toolchain file](rust-toolchain.toml) for the Rust version.
+This repository builds alone. The [workspace manifest](Cargo.toml) names Aethergate, Cantrips, Procession, Scriptorium, Wayfinder and the interactive contract, each by its commit, and Cargo fetches them. See the [toolchain file](rust-toolchain.toml) for the Rust version.
 
 ## What exists now (`crates/minstrel-engine`)
 
