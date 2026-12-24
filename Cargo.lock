@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "runepact"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=a53fafe685cb7b8010ef38f800b3dc2e1142e951#a53fafe685cb7b8010ef38f800b3dc2e1142e951"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=ae3687869d507e986dbc505eabee80326e92b541#ae3687869d507e986dbc505eabee80326e92b541"
 dependencies = [
  "serde",
  "serde_json",
@@ -506,7 +506,7 @@ dependencies = [
 [[package]]
 name = "runepact-reader"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=a53fafe685cb7b8010ef38f800b3dc2e1142e951#a53fafe685cb7b8010ef38f800b3dc2e1142e951"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=ae3687869d507e986dbc505eabee80326e92b541#ae3687869d507e986dbc505eabee80326e92b541"
 dependencies = [
  "scriptorium-flac",
  "serde_json",
@@ -546,12 +546,12 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 [[package]]
 name = "scriptorium-codec"
 version = "0.3.0"
-source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=e15064b7020c3aa3b624d60948500ee4cf1c130a#e15064b7020c3aa3b624d60948500ee4cf1c130a"
+source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=f2d5139b9c338bce6f1a287b4546b2123a31b673#f2d5139b9c338bce6f1a287b4546b2123a31b673"
 
 [[package]]
 name = "scriptorium-flac"
 version = "0.3.0"
-source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=a995297530bf9ac4665e9e2530d6774d9ee6bc4c#a995297530bf9ac4665e9e2530d6774d9ee6bc4c"
+source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=f2d5139b9c338bce6f1a287b4546b2123a31b673#f2d5139b9c338bce6f1a287b4546b2123a31b673"
 
 [[package]]
 name = "semver"
