@@ -10,6 +10,11 @@
 pub mod android_play;
 pub mod song;
 
+/// The example of the repository's README is a test.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
