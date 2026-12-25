@@ -1,6 +1,6 @@
 # Notes for agents and contributors
 
-The interactive music player prototype: a playback engine and a browser runner for `.sasplay` songs.
+The interactive music player: a playback engine and a browser runner for `.sasplay` songs.
 
 Read [README.md](README.md) first: it says what exists today and what is planned. Do not use or document a planned API.
 
