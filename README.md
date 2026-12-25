@@ -25,7 +25,7 @@ This repository builds alone. The [workspace manifest](Cargo.toml) names Aetherg
 - **Nonlinear Interactive & Autonomous Playback:** Drives `wayfinder::Director` across Themes $A, B, C$ and transition bridges with pre-entry pickups, post-exit tail fadeouts, and autonomous progression for passive listening.
 - **Platform scope:** the playback core and browser runner are developer targets. Check [Aethergate](https://github.com/signalsandsorcery/aethergate-audio-platform) for native device support.
 
-Hear nothing, but see that a song plays whole:
+See that a song plays whole, without a sound:
 
 ```sh
 cargo run -p minstrel-native -- --offline crates/minstrel-engine/tests/two-scenes.sasplay
@@ -33,11 +33,44 @@ cargo run -p minstrel-native -- --offline crates/minstrel-engine/tests/two-scene
 
 It renders the song from its entrance to the end of its final silence and prints its length, its peak and the SHA-256 of its 16-bit samples.
 
-## Playback roadmap
+## Play a song in your own program
 
-The first Lab export phase gives Minstrel one song with rendered scenes and directed transitions, including entrances from silence and exits to silence. The player will follow authored joins whether the listener picks a scene or automatic playback advances the song.
+The song is a `Process` of [Aethergate](https://github.com/signalsandsorcery/aethergate-audio-platform). Give it to a device, or render it into a buffer as here:
 
-The second phase extends `.sasplay` to multiple songs and stable scene identities. Minstrel will resolve song destinations and direct scene destinations across songs, along the paths the author defines. Earlier draft bundles stay part of playback regression testing. [Lab workflow](https://signalsandsorcery.com/app/#from-studio-to-lab)
+```rust
+use std::sync::Arc;
+
+use aethergate::Offline;
+use minstrel_engine::MinstrelControls;
+use minstrel_engine::song::{Ending, RATE, open_song};
+
+# let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/two-scenes.sasplay"));
+// let bytes = std::fs::read("song.sasplay")?;
+let song = open_song(bytes)?; // checks and decodes the whole song: not on the audio thread
+for scene in &song.song().scenes {
+    println!("{}", scene.name);
+}
+
+let controls = Arc::new(MinstrelControls::default());
+let player = song.start(Ending::Stop, Arc::clone(&controls));
+let mut out = Offline::new(RATE, 2, 256, Box::new(player));
+let mut block = [0.0_f32; 512]; // 256 frames, left and right
+out.render(&mut block);
+
+// The listener picks the second scene. It comes where the scene that plays has its transition to it.
+controls.request_theme(song.theme_of_scene(1).expect("the song has two scenes"));
+while !controls.is_finished() {
+    out.render(&mut block);
+}
+# Ok::<(), minstrel_engine::song::Refusal>(())
+```
+
+`controls.request_stay()` keeps the scene that plays for one more round, `request_finish()` ends the song through its own exit, and `snapshot()` says which scene plays and what was answered. All of them can be called from any thread.
+
+## Not in it yet
+
+- **Songs that play while they load.** `open_song` takes the whole file. The player on the [music site](https://signalsandsorceryapi.com/) begins after the first part; it is another program.
+- **Several songs in one file,** with transitions between songs. The [format](https://github.com/signalsandsorcery/runepact-contract) does not have that yet either.
 
 ## Licence
 
