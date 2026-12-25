@@ -4,13 +4,13 @@
   <img src="docs/images/minstrel.png" alt="A mechanical harp sends waves to twin gramophone horns" width="540">
 </p>
 
-**The Signals & Sorcery interactive audio player prototype, with a Rust playback core and a browser prototype.**
+**The interactive music player of Signals & Sorcery: a Rust playback core that runs on the desktop and in the browser.**
 
 Part of [Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music. Minstrel is the player: it plays a song exported as one `.sasplay` file and lets the listener choose a path through it.
 
-Minstrel combines Signals & Sorcery audio libraries in a Rust player. The project explores gapless playback, multi-stem arrangements and nonlinear interactive music using the draft [`.sasplay` format](https://github.com/signalsandsorcery/runepact-contract).
+Minstrel combines Signals & Sorcery audio libraries in a Rust player. It plays the scenes of a song and the transitions between them without a gap, from one file in the open [`.sasplay` format](https://github.com/signalsandsorcery/runepact-contract).
 
-**Status: Early prototype.** The [engine](crates/minstrel-engine/) and [web crate](crates/minstrel-web/) are public. Native Android and iOS playback are under development.
+**Status: [Developer preview](https://signalsandsorcery.com/components/#what-the-status-means).** It plays whole songs, and its shape still changes: the place to be if you want a say in it. Start with the [engine](crates/minstrel-engine/) or the [web crate](crates/minstrel-web/). Android and iOS are being built.
 
 [Components](https://signalsandsorcery.com/components/) · [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) · [Wayfinder](https://github.com/signalsandsorcery/wayfinder-interactive-music)
 
