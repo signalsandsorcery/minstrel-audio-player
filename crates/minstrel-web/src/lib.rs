@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use aethergate_web::WebRunner;
+use minstrel_engine::song::{Ending, RATE as SONG_RATE, open_song};
 use minstrel_engine::{AudioClip, MinstrelControls, MinstrelProcess, SegmentBank};
 use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
 use scriptorium_codec::qoa;
@@ -21,6 +22,7 @@ const MAX_FRAMES: usize = 128;
 struct WebState {
     runner: WebRunner,
     controls: Arc<MinstrelControls>,
+    song_themes: Vec<u32>,
 }
 
 thread_local!(static STATE: RefCell<Option<WebState>> = const { RefCell::new(None) });
@@ -135,8 +137,107 @@ pub extern "C" fn start(sample_rate: u32) -> bool {
     let controls = Arc::new(MinstrelControls::default());
     let proc = MinstrelProcess::new_interactive(graph, bank, 42, Arc::clone(&controls));
     let runner = WebRunner::new(Box::new(proc), rate, 2, MAX_FRAMES as u32);
-    STATE.set(Some(WebState { runner, controls }));
+    STATE.set(Some(WebState {
+        runner,
+        controls,
+        song_themes: vec![1, 2, 3],
+    }));
     true
+}
+
+/// Allocates a zero-filled byte buffer in WebAssembly linear memory so the host can copy a `.sasplay` file into it.
+/// Free it with [`free_bytes`] after calling [`start_sasplay`].
+#[unsafe(no_mangle)]
+pub extern "C" fn alloc_bytes(len: usize) -> *mut u8 {
+    if len == 0 {
+        return core::ptr::null_mut();
+    }
+    let buf = vec![0u8; len].into_boxed_slice();
+    Box::into_raw(buf).cast::<u8>()
+}
+
+/// Frees a buffer previously returned by [`alloc_bytes`].
+///
+/// # Safety
+/// `ptr` must have been returned by [`alloc_bytes`] with the exact same `len` and must not be freed more than once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free_bytes(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `ptr` came from `alloc_bytes(len)` and has not been freed yet.
+    unsafe {
+        let slice = core::ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice));
+    }
+}
+
+/// Opens a `.sasplay` (format version 2 or 3) archive from linear memory and starts interactive playback at 48 kHz.
+/// Returns the number of scenes on success, or `0` if the pointer is null/empty or the archive is refused.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `ptr..ptr.add(len)` must be valid for immutable reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn start_sasplay(ptr: *const u8, len: usize, loop_song: bool) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for reading `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let Ok(song) = open_song(bytes) else {
+        return 0;
+    };
+    let count = song.song().scenes.len();
+    let song_themes: Vec<u32> = (0..count)
+        .map(|i| song.theme_of_scene(i).map_or(0, |t| t.0))
+        .collect();
+    let ending = if loop_song {
+        Ending::StartOver
+    } else {
+        Ending::Stop
+    };
+    let controls = Arc::new(MinstrelControls::default());
+    let proc = song.start(ending, Arc::clone(&controls));
+    let runner = WebRunner::new(Box::new(proc), SONG_RATE, 2, MAX_FRAMES as u32);
+    STATE.set(Some(WebState {
+        runner,
+        controls,
+        song_themes,
+    }));
+    count as i32
+}
+
+/// Number of scenes in the loaded song (`0` before start).
+#[unsafe(no_mangle)]
+pub extern "C" fn scene_count() -> u32 {
+    STATE.with_borrow(|s| s.as_ref().map_or(0, |st| st.song_themes.len() as u32))
+}
+
+/// Theme id to pass to [`trigger_theme`] for `scene_index` (`-1` when out of range or before start).
+#[unsafe(no_mangle)]
+pub extern "C" fn theme_of_scene(scene_index: u32) -> i32 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|st| st.song_themes.get(scene_index as usize).copied())
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(-1)
+    })
+}
+
+/// Requests finishing the active song through its exit and final silence.
+#[unsafe(no_mangle)]
+pub extern "C" fn finish() {
+    STATE.with_borrow(|s| {
+        if let Some(st) = s {
+            st.controls.request_finish();
+        }
+    });
+}
+
+/// Whether the active song has finished playing.
+#[unsafe(no_mangle)]
+pub extern "C" fn is_finished() -> bool {
+    STATE.with_borrow(|s| s.as_ref().is_some_and(|st| st.controls.is_finished()))
 }
 
 /// Renders `frames` (`<= 128`) into the planar output buffers.

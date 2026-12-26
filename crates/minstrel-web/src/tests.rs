@@ -158,3 +158,67 @@ fn the_gain_is_in_decibels() {
     let ratio = play(2 * BAR) / full;
     assert!((ratio - 0.1).abs() < 0.005, "{ratio}");
 }
+
+#[test]
+fn sasplay_rejects_null_empty_and_invalid_bytes() {
+    // SAFETY: Null pointer and empty length are handled safely.
+    assert_eq!(unsafe { start_sasplay(core::ptr::null(), 0, false) }, 0);
+    // SAFETY: Null pointer with nonzero length is rejected before reading.
+    assert_eq!(unsafe { start_sasplay(core::ptr::null(), 16, false) }, 0);
+    let bad = b"not a sasplay zip";
+    let ptr = alloc_bytes(bad.len());
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` holds `bad.len()` writable bytes from `alloc_bytes`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bad.as_ptr(), ptr, bad.len());
+        assert_eq!(start_sasplay(ptr, bad.len(), false), 0);
+        free_bytes(ptr, bad.len());
+    }
+    assert_eq!(scene_count(), 0);
+    assert_eq!(theme_of_scene(0), -1);
+}
+
+#[test]
+fn sasplay_opens_renders_and_switches_scenes_interactively() {
+    let song_bytes = include_bytes!("../../minstrel-engine/tests/two-scenes.sasplay");
+    let ptr = alloc_bytes(song_bytes.len());
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` was allocated with `song_bytes.len()` bytes via `alloc_bytes`.
+    let count = unsafe {
+        core::ptr::copy_nonoverlapping(song_bytes.as_ptr(), ptr, song_bytes.len());
+        let n = start_sasplay(ptr, song_bytes.len(), true);
+        free_bytes(ptr, song_bytes.len());
+        n
+    };
+    assert_eq!(count, 2);
+    assert_eq!(scene_count(), 2);
+    let t0 = theme_of_scene(0);
+    let t1 = theme_of_scene(1);
+    assert!(t0 >= 0);
+    assert!(t1 >= 0);
+    assert_ne!(t0, t1);
+    assert_eq!(theme_of_scene(99), -1);
+
+    assert!(play(16) > 0.0);
+    assert_eq!(current_theme(), t0 as u32);
+
+    let before = scene_report();
+    trigger_theme(t1 as u32);
+    play(1);
+    let code = answered(before, scene_report());
+    assert_eq!(code, QUEUED);
+    assert_eq!(pending_theme(), t1 as u32);
+
+    // Stay withdraws the pending scene change cleanly.
+    let before_stay = stay_report();
+    stay();
+    play(1);
+    let stay_code = answered(before_stay, stay_report());
+    assert!((1..=11).contains(&stay_code), "stay_code={stay_code}");
+    withdraw_stay();
+    play(1);
+
+    assert!(!is_finished());
+    finish();
+    play(1);
+}
