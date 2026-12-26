@@ -4,16 +4,18 @@ version = 4
 
 [[package]]
 name = "aethergate"
-version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=c4f238d8e80e7123da00df44edc0808b1e9fbd6f#c4f238d8e80e7123da00df44edc0808b1e9fbd6f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d7521a10f70d33ebc3534f4a3dbea06ba1fc7d3d46c6c6f8da127e0e8c18c8b"
 dependencies = [
  "runecraft-core",
 ]
 
 [[package]]
 name = "aethergate-android"
-version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=c4f238d8e80e7123da00df44edc0808b1e9fbd6f#c4f238d8e80e7123da00df44edc0808b1e9fbd6f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55ae0d28f7bad3112934f5a19f303c028e5b02fd5b5e59eab3941f2dbdbc3e2a"
 dependencies = [
  "aethergate",
  "ndk-sys",
@@ -21,8 +23,9 @@ dependencies = [
 
 [[package]]
 name = "aethergate-web"
-version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=c4f238d8e80e7123da00df44edc0808b1e9fbd6f#c4f238d8e80e7123da00df44edc0808b1e9fbd6f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e0b9c1db5d9ed4740c9835ca265bca5b4bb34ecd8ef476b73c7147872418757"
 dependencies = [
  "aethergate",
 ]
@@ -65,8 +68,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cantrips"
-version = "0.5.0"
-source = "git+https://github.com/signalsandsorcery/cantrips-audio-dsp?rev=a3bfe54713906ad00043d6c82095a44d9afda2c8#a3bfe54713906ad00043d6c82095a44d9afda2c8"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62c60ed813fee7b4d511c41a14f41c30c49c89401b25738db3275f3a5d28ed74"
 dependencies = [
  "libm",
 ]
@@ -148,14 +152,13 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "generator"
-version = "0.8.13"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
 dependencies = [
  "libc",
  "log",
- "windows-core",
- "windows-sys",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -263,11 +266,12 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.107"
+version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
 dependencies = [
  "cfg-if",
+ "tokio",
  "wasm-bindgen",
 ]
 
@@ -279,9 +283,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -349,7 +353,7 @@ dependencies = [
  "scriptorium-codec",
  "serde_json",
  "sha2",
- "wayfinder",
+ "wayfinder-music",
 ]
 
 [[package]]
@@ -373,7 +377,7 @@ dependencies = [
  "minstrel-engine",
  "orrery-time",
  "scriptorium-codec",
- "wayfinder",
+ "wayfinder-music",
 ]
 
 [[package]]
@@ -414,9 +418,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "orrery-time"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24cfaaa23468b481bff7b0040132e487af51473f7cb91b5470e1032d7656b6e8"
+checksum = "0ff55cf7866135fb527adc03749a742df47869769b1ed8ad91429e4df190f869"
 
 [[package]]
 name = "pin-project-lite"
@@ -426,17 +430,18 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "procession"
-version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/procession-timeline-engine?rev=8e005f82209ea6bf1a75ba081ecdfa0a90239bf8#8e005f82209ea6bf1a75ba081ecdfa0a90239bf8"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ece224af4f1fb453bb1abfbdf9b166e43c487158e50e4f3244d7c0ac3d207e33"
 dependencies = [
  "orrery-time",
 ]
@@ -497,7 +502,8 @@ dependencies = [
 [[package]]
 name = "runepact"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=ae3687869d507e986dbc505eabee80326e92b541#ae3687869d507e986dbc505eabee80326e92b541"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d07dfa953b214db9a1959746162cbb32ce3f1c17289f85d6a000c192d5b0465f"
 dependencies = [
  "serde",
  "serde_json",
@@ -506,7 +512,8 @@ dependencies = [
 [[package]]
 name = "runepact-reader"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=ae3687869d507e986dbc505eabee80326e92b541#ae3687869d507e986dbc505eabee80326e92b541"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521ce8edb5558e6993d8efec4c20df6cbf464cae023014d0e54dd8767aa11a09"
 dependencies = [
  "scriptorium-flac",
  "serde_json",
@@ -546,12 +553,14 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 [[package]]
 name = "scriptorium-codec"
 version = "0.3.0"
-source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=f2d5139b9c338bce6f1a287b4546b2123a31b673#f2d5139b9c338bce6f1a287b4546b2123a31b673"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee23d1918772c3e7088612e4c83457775ee139f0fa1be2d4128173e835ac9573"
 
 [[package]]
 name = "scriptorium-flac"
-version = "0.3.0"
-source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media?rev=f2d5139b9c338bce6f1a287b4546b2123a31b673#f2d5139b9c338bce6f1a287b4546b2123a31b673"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02077415864e6745f780c5cf6277f95fde7e3ab2fab4e3d39bf15ec8cdf41843"
 
 [[package]]
 name = "semver"
@@ -639,9 +648,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "syn"
@@ -667,18 +676,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -695,10 +704,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "tracing"
-version = "0.1.44"
+name = "tokio"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-core",
@@ -726,9 +744,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -784,9 +802,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -796,9 +814,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -806,9 +824,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -819,17 +837,18 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
-name = "wayfinder"
-version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/wayfinder-interactive-music?rev=e45723a371c46532e8cd04c5c0d85a65e31d7172#e45723a371c46532e8cd04c5c0d85a65e31d7172"
+name = "wayfinder-music"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90352cbd3433d438537cfe181d94cc1919fe134d041bc796f8ca76224ab2ffdb"
 dependencies = [
  "orrery-time",
 ]
@@ -844,41 +863,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-core"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "803590c6856f51d15fa2e9fabe4f4703122c8737f72ef2741b4ac09d4c2192f5"
-dependencies = [
- "windows-implement",
- "windows-interface",
- "windows-link 0.100.0",
- "windows-result",
- "windows-strings",
-]
-
-[[package]]
-name = "windows-implement"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bc1bc82e5a1b1a4d7255861b07881a0407b552f50a4d8543c0c7276fa96f6e8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "windows-interface"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -886,27 +870,9 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-link"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
-
-[[package]]
-name = "windows-result"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
-dependencies = [
- "windows-link 0.100.0",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
-dependencies = [
- "windows-link 0.100.0",
-]
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-sys"

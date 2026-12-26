@@ -14,6 +14,6 @@ crate-type = ["cdylib"]
 [dependencies]
 aethergate-web.workspace = true
 minstrel-engine = { path = "../minstrel-engine" }
-orrery-time = "0.4.0"
+orrery-time.workspace = true
 scriptorium-codec.workspace = true
 wayfinder.workspace = true

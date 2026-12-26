@@ -11,7 +11,7 @@ description = "Headless 6-platform audio player engine built on Signals & Sorcer
 [dependencies]
 aethergate.workspace = true
 cantrips.workspace = true
-orrery-time = "0.4.0"
+orrery-time.workspace = true
 procession.workspace = true
 runepact.workspace = true
 runepact-reader.workspace = true
