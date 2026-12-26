@@ -724,6 +724,32 @@ struct ActiveArrangementRegion {
     source_pos: usize,
 }
 
+const MAX_INTERACTIVE_VOICES: usize = 64;
+
+/// Push a voice into a preallocated pool without ever reallocating on the RT thread.
+/// If the pool is full, expired voices (past `stop_frame + tail_frames`) are pruned first;
+/// if still full, the earliest-stopped voice (or index 0 if none are stopped) is evicted.
+fn push_bounded_voice(voices: &mut Vec<ActiveVoice>, voice: ActiveVoice, frame_cursor: u64) {
+    if voices.len() == voices.capacity() {
+        voices.retain(|v| {
+            !v.stop_frame
+                .is_some_and(|s| frame_cursor >= s + v.tail_frames)
+        });
+    }
+    if voices.len() == voices.capacity() && !voices.is_empty() {
+        let evict_idx = voices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.stop_frame.map(|s| (i, s + v.tail_frames)))
+            .min_by_key(|&(_, end)| end)
+            .map_or(0, |(i, _)| i);
+        voices.swap_remove(evict_idx);
+    }
+    if voices.len() < voices.capacity() {
+        voices.push(voice);
+    }
+}
+
 #[derive(Clone)]
 struct ActiveVoice {
     segment: SegmentRef,
@@ -863,7 +889,7 @@ impl MinstrelProcess {
             mode: EngineMode::Interactive {
                 director: Box::new(director),
                 bank,
-                voices: Vec::with_capacity(16),
+                voices: Vec::with_capacity(MAX_INTERACTIVE_VOICES),
                 actions: Vec::with_capacity(32),
                 frame_cursor: 0,
             },
@@ -1291,14 +1317,18 @@ impl Process for MinstrelProcess {
                             source_offset_frames,
                         } => {
                             if let Some(clip) = bank.get(segment) {
-                                voices.push(ActiveVoice {
-                                    segment,
-                                    clip: Arc::clone(clip),
-                                    start_frame: at_frame,
-                                    source_offset: source_offset_frames,
-                                    stop_frame: None,
-                                    tail_frames: 0,
-                                });
+                                push_bounded_voice(
+                                    voices,
+                                    ActiveVoice {
+                                        segment,
+                                        clip: Arc::clone(clip),
+                                        start_frame: at_frame,
+                                        source_offset: source_offset_frames,
+                                        stop_frame: None,
+                                        tail_frames: 0,
+                                    },
+                                    *frame_cursor,
+                                );
                             }
                         }
                         DirectorAction::StopSegment {
@@ -2583,5 +2613,49 @@ mod tests {
         assert_eq!(scene_answer(&controls), (1, "UNSUPPORTED"));
         assert_eq!(controls.current_theme(), None);
         assert!(!controls.stay_held());
+    }
+
+    #[test]
+    fn interactive_voice_pool_never_reallocates_and_evicts_expired_first() {
+        let clip = Arc::new(AudioClip::from_planar(48_000, vec![vec![0.0; 128]; 2]).unwrap());
+        let mut voices = Vec::with_capacity(MAX_INTERACTIVE_VOICES);
+        let mk = |seg: u32, stop: Option<u64>, tail: u64| ActiveVoice {
+            segment: SegmentRef::Theme(ThemeId(seg)),
+            clip: Arc::clone(&clip),
+            start_frame: 0,
+            source_offset: 0,
+            stop_frame: stop,
+            tail_frames: tail,
+        };
+
+        // Fill pool: voice 0 is already expired at frame 100.
+        push_bounded_voice(&mut voices, mk(0, Some(50), 20), 100);
+        for i in 1..MAX_INTERACTIVE_VOICES {
+            push_bounded_voice(&mut voices, mk(i as u32, None, 0), 100);
+        }
+        assert_eq!(voices.len(), MAX_INTERACTIVE_VOICES);
+        assert_eq!(voices.capacity(), MAX_INTERACTIVE_VOICES);
+
+        // Next push prunes expired voice 0 instead of evicting an active voice.
+        push_bounded_voice(&mut voices, mk(999, None, 0), 100);
+        assert_eq!(voices.capacity(), MAX_INTERACTIVE_VOICES);
+        assert_eq!(voices.len(), MAX_INTERACTIVE_VOICES);
+        assert!(
+            voices
+                .iter()
+                .all(|v| v.segment != SegmentRef::Theme(ThemeId(0)))
+        );
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.segment == SegmentRef::Theme(ThemeId(999)))
+        );
+
+        // Pushing 20 more active voices never grows capacity.
+        for i in 1000..1020 {
+            push_bounded_voice(&mut voices, mk(i, None, 0), 100);
+            assert_eq!(voices.capacity(), MAX_INTERACTIVE_VOICES);
+            assert!(voices.len() <= MAX_INTERACTIVE_VOICES);
+        }
     }
 }
