@@ -10,15 +10,15 @@ license = "MIT"
 repository = "https://github.com/signalsandsorcery/minstrel-audio-player"
 publish = false
 
-# The sibling components, each by its commit, so that this repository builds alone. All crates of one repository have the
-# same commit: a type from two commits is two types. To move one, change its lines here, in the pull request that needs it.
+# Published Signals & Sorcery components from crates.io (2026-12-25 releases).
 [workspace.dependencies]
-aethergate = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "c4f238d8e80e7123da00df44edc0808b1e9fbd6f" }
-aethergate-android = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "c4f238d8e80e7123da00df44edc0808b1e9fbd6f" }
-aethergate-web = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "c4f238d8e80e7123da00df44edc0808b1e9fbd6f" }
-cantrips = { git = "https://github.com/signalsandsorcery/cantrips-audio-dsp", rev = "a3bfe54713906ad00043d6c82095a44d9afda2c8" }
-procession = { git = "https://github.com/signalsandsorcery/procession-timeline-engine", rev = "8e005f82209ea6bf1a75ba081ecdfa0a90239bf8" }
-runepact = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "ae3687869d507e986dbc505eabee80326e92b541" }
-runepact-reader = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "ae3687869d507e986dbc505eabee80326e92b541" }
-scriptorium-codec = { git = "https://github.com/signalsandsorcery/scriptorium-audio-media", rev = "f2d5139b9c338bce6f1a287b4546b2123a31b673" }
-wayfinder = { git = "https://github.com/signalsandsorcery/wayfinder-interactive-music", rev = "e45723a371c46532e8cd04c5c0d85a65e31d7172" }
+aethergate = "0.2.0"
+aethergate-android = "0.2.0"
+aethergate-web = "0.2.0"
+cantrips = "0.6.0"
+orrery-time = "0.4.1"
+procession = "0.2.0"
+runepact = "0.1.0"
+runepact-reader = "0.1.0"
+scriptorium-codec = "0.3.0"
+wayfinder = { package = "wayfinder-music", version = "0.2.0" }
