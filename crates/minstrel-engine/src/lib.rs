@@ -379,6 +379,140 @@ impl AudioClip {
         };
         (l, r)
     }
+
+    #[inline]
+    fn sample_stereo_clamped(&self, idx: isize, looping: bool) -> (f32, f32) {
+        if self.frames == 0 {
+            return (0.0, 0.0);
+        }
+        let frame = if looping {
+            idx.rem_euclid(self.frames as isize) as usize
+        } else if idx <= 0 {
+            0
+        } else if (idx as usize) >= self.frames {
+            self.frames - 1
+        } else {
+            idx as usize
+        };
+        self.sample_stereo(frame)
+    }
+
+    #[inline]
+    fn sample_stereo_cubic(&self, pos: f64, looping: bool) -> (f32, f32) {
+        if self.frames == 0 || (!looping && pos >= self.frames as f64) {
+            return (0.0, 0.0);
+        }
+        let base = pos.floor();
+        let frac = (pos - base) as f32;
+        let idx = base as isize;
+        if frac <= 1e-6 {
+            return self.sample_stereo_clamped(idx, looping);
+        }
+        let (l0, r0) = self.sample_stereo_clamped(idx - 1, looping);
+        let (l1, r1) = self.sample_stereo_clamped(idx, looping);
+        let (l2, r2) = self.sample_stereo_clamped(idx + 1, looping);
+        let (l3, r3) = self.sample_stereo_clamped(idx + 2, looping);
+        (
+            hermite4([l0, l1, l2, l3], frac),
+            hermite4([r0, r1, r2, r3], frac),
+        )
+    }
+}
+
+#[inline]
+fn hermite4(h: [f32; 4], t: f32) -> f32 {
+    let c0 = h[1];
+    let c1 = 0.5 * (h[2] - h[0]);
+    let c2 = h[0] - 2.5 * h[1] + 2.0 * h[2] - 0.5 * h[3];
+    let c3 = 0.5 * (h[3] - h[0]) + 1.5 * (h[1] - h[2]);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+const SRC_PULL_FRAMES: usize = 64;
+
+/// Allocation-free streaming 4-point Catmull-Rom resampler for adapting 48 kHz `.sasplay`
+/// segments to arbitrary host sample rates (`8_000..=768_000` Hz).
+struct StreamResampler {
+    hist_l: [f32; 4],
+    hist_r: [f32; 4],
+    frac: f64,
+    primed: bool,
+    buf_l: [f32; SRC_PULL_FRAMES],
+    buf_r: [f32; SRC_PULL_FRAMES],
+    buf_pos: usize,
+    buf_len: usize,
+}
+
+impl Default for StreamResampler {
+    fn default() -> Self {
+        Self {
+            hist_l: [0.0; 4],
+            hist_r: [0.0; 4],
+            frac: 0.0,
+            primed: false,
+            buf_l: [0.0; SRC_PULL_FRAMES],
+            buf_r: [0.0; SRC_PULL_FRAMES],
+            buf_pos: 0,
+            buf_len: 0,
+        }
+    }
+}
+
+impl StreamResampler {
+    #[inline]
+    fn pull_one(
+        &mut self,
+        player: &mut song::SongPlayer,
+        controls: &MinstrelControls,
+    ) -> (f32, f32) {
+        if self.buf_pos >= self.buf_len {
+            self.buf_l.fill(0.0);
+            self.buf_r.fill(0.0);
+            player.render(&mut self.buf_l, &mut self.buf_r, controls);
+            self.buf_pos = 0;
+            self.buf_len = SRC_PULL_FRAMES;
+        }
+        let s = (self.buf_l[self.buf_pos], self.buf_r[self.buf_pos]);
+        self.buf_pos += 1;
+        s
+    }
+
+    fn render(
+        &mut self,
+        player: &mut song::SongPlayer,
+        controls: &MinstrelControls,
+        source_rate: u32,
+        host_rate: u32,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
+            return;
+        }
+        let step = f64::from(source_rate.max(1)) / f64::from(host_rate.max(1));
+        if !self.primed {
+            let s0 = self.pull_one(player, controls);
+            let s1 = self.pull_one(player, controls);
+            let s2 = self.pull_one(player, controls);
+            self.hist_l = [s0.0, s0.0, s1.0, s2.0];
+            self.hist_r = [s0.1, s0.1, s1.1, s2.1];
+            self.frac = 0.0;
+            self.primed = true;
+        }
+        for i in 0..frames {
+            let t = self.frac as f32;
+            left[i] = hermite4(self.hist_l, t);
+            right[i] = hermite4(self.hist_r, t);
+            self.frac += step;
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                let next = self.pull_one(player, controls);
+                self.hist_l = [self.hist_l[1], self.hist_l[2], self.hist_l[3], next.0];
+                self.hist_r = [self.hist_r[1], self.hist_r[2], self.hist_r[3], next.1];
+            }
+        }
+    }
 }
 
 /// Lock-free atomic meter snapshot shared between the audio thread and any UI/lock-screen thread.
@@ -722,6 +856,7 @@ struct ActiveArrangementRegion {
     clip: Arc<AudioClip>,
     control: Option<Arc<StemControl>>,
     source_pos: usize,
+    source_pos_frac: f64,
 }
 
 const MAX_INTERACTIVE_VOICES: usize = 64;
@@ -765,11 +900,13 @@ enum EngineMode {
         clip: Arc<AudioClip>,
         looping: bool,
         cursor: usize,
+        frac_cursor: f64,
     },
     MultiStem {
         stems: Vec<StemTrack>,
         looping: bool,
         cursor: usize,
+        frac_cursor: f64,
     },
     Interactive {
         director: Box<Director>,
@@ -801,6 +938,8 @@ pub struct MasterFxConfig {
 pub struct MinstrelProcess {
     mode: EngineMode,
     controls: Arc<MinstrelControls>,
+    host_rate: u32,
+    song_resampler: Box<StreamResampler>,
     fx_config: MasterFxConfig,
     eq_l: Option<Biquad>,
     eq_r: Option<Biquad>,
@@ -816,14 +955,16 @@ impl MinstrelProcess {
         Self {
             mode,
             controls,
+            host_rate: song::RATE,
+            song_resampler: Box::default(),
             fx_config: MasterFxConfig::default(),
             eq_l: None,
             eq_r: None,
             delay: None,
             gain: None,
             limiter: None,
-            scratch_l: Vec::new(),
-            scratch_r: Vec::new(),
+            scratch_l: vec![0.0; 128],
+            scratch_r: vec![0.0; 128],
         }
     }
 
@@ -833,21 +974,25 @@ impl MinstrelProcess {
         looping: bool,
         controls: Arc<MinstrelControls>,
     ) -> Self {
+        let default_rate = clip.sample_rate.max(1);
         Self {
             mode: EngineMode::Linear {
                 clip,
                 looping,
                 cursor: 0,
+                frac_cursor: 0.0,
             },
             controls,
+            host_rate: default_rate,
+            song_resampler: Box::default(),
             fx_config: MasterFxConfig::default(),
             eq_l: None,
             eq_r: None,
             delay: None,
             gain: None,
             limiter: None,
-            scratch_l: Vec::new(),
-            scratch_r: Vec::new(),
+            scratch_l: vec![0.0; 128],
+            scratch_r: vec![0.0; 128],
         }
     }
 
@@ -857,21 +1002,27 @@ impl MinstrelProcess {
         looping: bool,
         controls: Arc<MinstrelControls>,
     ) -> Self {
+        let default_rate = stems
+            .first()
+            .map_or(song::RATE, |s| s.clip.sample_rate.max(1));
         Self {
             mode: EngineMode::MultiStem {
                 stems,
                 looping,
                 cursor: 0,
+                frac_cursor: 0.0,
             },
             controls,
+            host_rate: default_rate,
+            song_resampler: Box::default(),
             fx_config: MasterFxConfig::default(),
             eq_l: None,
             eq_r: None,
             delay: None,
             gain: None,
             limiter: None,
-            scratch_l: Vec::new(),
-            scratch_r: Vec::new(),
+            scratch_l: vec![0.0; 128],
+            scratch_r: vec![0.0; 128],
         }
     }
 
@@ -894,14 +1045,16 @@ impl MinstrelProcess {
                 frame_cursor: 0,
             },
             controls,
+            host_rate: song::RATE,
+            song_resampler: Box::default(),
             fx_config: MasterFxConfig::default(),
             eq_l: None,
             eq_r: None,
             delay: None,
             gain: None,
             limiter: None,
-            scratch_l: Vec::new(),
-            scratch_r: Vec::new(),
+            scratch_l: vec![0.0; 128],
+            scratch_r: vec![0.0; 128],
         }
     }
 
@@ -943,14 +1096,16 @@ impl MinstrelProcess {
                 frame_cursor: 0,
             },
             controls,
+            host_rate: song::RATE,
+            song_resampler: Box::default(),
             fx_config: MasterFxConfig::default(),
             eq_l: None,
             eq_r: None,
             delay: None,
             gain: None,
             limiter: None,
-            scratch_l: Vec::new(),
-            scratch_r: Vec::new(),
+            scratch_l: vec![0.0; 128],
+            scratch_r: vec![0.0; 128],
         }
     }
 
@@ -1176,39 +1331,76 @@ fn mix_theme_stems(rate: u32, stems: &[Arc<AudioClip>]) -> Result<Arc<AudioClip>
 
 impl Process for MinstrelProcess {
     fn prepare(&mut self, granted: &Granted) {
-        let rate = granted.rate.max(8_000);
         let max_frames = (granted.max_frames_per_call as usize).max(128);
+        self.configure_rate_and_capacity(granted.rate, max_frames);
+    }
+
+    fn process(&mut self, io: &mut Io<'_>) {
+        self.render_interleaved(io.frames, io.channels, io.output);
+    }
+}
+
+impl MinstrelProcess {
+    /// Configures the host playback sample rate (`sample_rate` Hz) and internal scratch capacity
+    /// for direct host-pull / game-engine mixer integration when not driven via `aethergate::Runner`.
+    pub fn set_host_rate(&mut self, sample_rate: u32) {
+        let cap = self.scratch_l.len().max(128);
+        self.configure_rate_and_capacity(sample_rate, cap);
+    }
+
+    fn configure_rate_and_capacity(&mut self, sample_rate: u32, max_frames: usize) {
+        self.host_rate = sample_rate.max(1);
+        let biquad_rate = f64::from(self.host_rate.max(1_000));
+        let fx_rate = self.host_rate.clamp(8_000, 192_000);
         self.eq_l = self
             .fx_config
             .biquad
-            .map(|cfg| Biquad::new(f64::from(rate), cfg));
+            .map(|cfg| Biquad::new(biquad_rate, cfg));
         self.eq_r = self
             .fx_config
             .biquad
-            .map(|cfg| Biquad::new(f64::from(rate), cfg));
+            .map(|cfg| Biquad::new(biquad_rate, cfg));
         self.delay = self
             .fx_config
             .delay
             .map(|cfg| StereoDelay::new(cfg.delay_samples.max(1), cfg));
-        self.gain = Gain::new(rate, 2, GainConfig::default()).ok();
-        self.limiter = Limiter::new(rate, 2, LimiterConfig::SAFETY).ok();
+        self.gain = Gain::new(fx_rate, 2, GainConfig::default()).ok();
+        self.limiter = Limiter::new(fx_rate, 2, LimiterConfig::SAFETY).ok();
         self.scratch_l.resize(max_frames, 0.0);
         self.scratch_r.resize(max_frames, 0.0);
     }
 
-    fn process(&mut self, io: &mut Io<'_>) {
-        let frames = io.frames;
+    /// Renders `frames` of interleaved audio (`channels` per frame) into `output` with zero heap allocations,
+    /// automatically slicing blocks larger than internal scratch capacity.
+    pub fn render_interleaved(&mut self, frames: usize, channels: usize, output: &mut [f32]) {
         if self.controls.paused.load(Ordering::Relaxed) || frames == 0 {
-            io.output.fill(0.0);
+            output.fill(0.0);
             self.controls.meters.store(0.0, 0.0);
             return;
         }
 
-        if self.scratch_l.len() < frames {
-            // Defensive cap if host exceeds max_frames_per_call without split
-            io.output.fill(0.0);
+        let needed = frames.saturating_mul(channels);
+        if channels > 0 && output.len() < needed {
+            output.fill(0.0);
             return;
         }
+
+        let cap = self.scratch_l.len().min(self.scratch_r.len()).max(1);
+        let mut offset = 0;
+        while offset < frames {
+            let chunk = (frames - offset).min(cap);
+            let out_slice = if channels == 0 {
+                &mut [][..]
+            } else {
+                &mut output[offset * channels..(offset + chunk) * channels]
+            };
+            self.process_chunk(chunk, channels, out_slice);
+            offset += chunk;
+        }
+    }
+
+    fn process_chunk(&mut self, frames: usize, channels: usize, out_slice: &mut [f32]) {
+        let host_rate = self.host_rate.max(1);
         let l = &mut self.scratch_l[..frames];
         let r = &mut self.scratch_r[..frames];
         l.fill(0.0);
@@ -1233,54 +1425,120 @@ impl Process for MinstrelProcess {
                 clip,
                 looping,
                 cursor,
+                frac_cursor,
             } => {
-                for i in 0..frames {
-                    if *cursor >= clip.frames {
-                        if *looping && clip.frames > 0 {
-                            *cursor = 0;
-                        } else {
-                            break;
+                if clip.sample_rate == 0 || clip.sample_rate == host_rate {
+                    for i in 0..frames {
+                        if *cursor >= clip.frames {
+                            if *looping && clip.frames > 0 {
+                                *cursor = 0;
+                            } else {
+                                break;
+                            }
                         }
+                        let (sl, sr) = clip.sample_stereo(*cursor);
+                        l[i] = sl;
+                        r[i] = sr;
+                        *cursor += 1;
                     }
-                    let (sl, sr) = clip.sample_stereo(*cursor);
-                    l[i] = sl;
-                    r[i] = sr;
-                    *cursor += 1;
+                    *frac_cursor = *cursor as f64;
+                } else {
+                    let step = f64::from(clip.sample_rate) / f64::from(host_rate);
+                    let len_f = clip.frames as f64;
+                    for i in 0..frames {
+                        if *frac_cursor >= len_f {
+                            if *looping && clip.frames > 0 {
+                                *frac_cursor %= len_f;
+                            } else {
+                                break;
+                            }
+                        }
+                        let (sl, sr) = clip.sample_stereo_cubic(*frac_cursor, *looping);
+                        l[i] = sl;
+                        r[i] = sr;
+                        *frac_cursor += step;
+                    }
+                    *cursor = (*frac_cursor as usize).min(clip.frames);
                 }
             }
             EngineMode::MultiStem {
                 stems,
                 looping,
                 cursor,
+                frac_cursor,
             } => {
-                let max_frames = stems.iter().map(|s| s.clip.frames).max().unwrap_or(0);
+                let all_native = stems
+                    .iter()
+                    .all(|s| s.clip.sample_rate == 0 || s.clip.sample_rate == host_rate);
                 let any_solo = stems.iter().any(|s| s.control.is_solo());
-                for i in 0..frames {
-                    if *cursor >= max_frames {
-                        if *looping && max_frames > 0 {
-                            *cursor = 0;
-                        } else {
-                            break;
+                if all_native {
+                    let max_frames = stems.iter().map(|s| s.clip.frames).max().unwrap_or(0);
+                    for i in 0..frames {
+                        if *cursor >= max_frames {
+                            if *looping && max_frames > 0 {
+                                *cursor = 0;
+                            } else {
+                                break;
+                            }
                         }
-                    }
-                    let mut sum_l = 0.0f32;
-                    let mut sum_r = 0.0f32;
-                    for stem in stems.iter() {
-                        let active = if any_solo {
-                            stem.control.is_solo()
-                        } else {
-                            !stem.control.is_muted()
-                        };
-                        if active {
-                            let g = stem.control.gain();
-                            let (sl, sr) = stem.clip.sample_stereo(*cursor);
-                            sum_l += sl * g;
-                            sum_r += sr * g;
+                        let mut sum_l = 0.0f32;
+                        let mut sum_r = 0.0f32;
+                        for stem in stems.iter() {
+                            let active = if any_solo {
+                                stem.control.is_solo()
+                            } else {
+                                !stem.control.is_muted()
+                            };
+                            if active {
+                                let g = stem.control.gain();
+                                let (sl, sr) = stem.clip.sample_stereo(*cursor);
+                                sum_l += sl * g;
+                                sum_r += sr * g;
+                            }
                         }
+                        l[i] = sum_l;
+                        r[i] = sum_r;
+                        *cursor += 1;
                     }
-                    l[i] = sum_l;
-                    r[i] = sum_r;
-                    *cursor += 1;
+                    *frac_cursor = *cursor as f64;
+                } else {
+                    let max_host_frames = stems
+                        .iter()
+                        .map(|s| {
+                            let sr = s.clip.sample_rate.max(1) as f64;
+                            (s.clip.frames as f64) * (host_rate as f64 / sr)
+                        })
+                        .fold(0.0f64, f64::max);
+                    for i in 0..frames {
+                        if *frac_cursor >= max_host_frames {
+                            if *looping && max_host_frames > 0.0 {
+                                *frac_cursor %= max_host_frames;
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut sum_l = 0.0f32;
+                        let mut sum_r = 0.0f32;
+                        for stem in stems.iter() {
+                            let active = if any_solo {
+                                stem.control.is_solo()
+                            } else {
+                                !stem.control.is_muted()
+                            };
+                            if active {
+                                let g = stem.control.gain();
+                                let sr = stem.clip.sample_rate.max(1) as f64;
+                                let src_pos = *frac_cursor * (sr / host_rate as f64);
+                                let (sl, sr_s) = stem.clip.sample_stereo_cubic(src_pos, *looping);
+                                sum_l += sl * g;
+                                sum_r += sr_s * g;
+                            }
+                        }
+                        l[i] = sum_l;
+                        r[i] = sum_r;
+                        *frac_cursor += 1.0;
+                    }
+                    *cursor = *frac_cursor as usize;
                 }
             }
             EngineMode::Interactive {
@@ -1416,12 +1674,14 @@ impl Process for MinstrelProcess {
                             } => {
                                 if let Some(clip) = bank.regions.get(&region) {
                                     active.retain(|r| !(r.lane == lane && r.region == region));
+                                    let frac = sf.whole as f64 + (sf.frac as f64 / 4_294_967_296.0);
                                     active.push(ActiveArrangementRegion {
                                         lane,
                                         region,
                                         clip: Arc::clone(clip),
                                         control: bank.lanes.get(&lane).cloned(),
                                         source_pos: sf.whole as usize,
+                                        source_pos_frac: frac,
                                     });
                                 }
                             }
@@ -1430,9 +1690,11 @@ impl Process for MinstrelProcess {
                                 region,
                                 source: SourcePos::Frame(sf),
                             } => {
+                                let frac = sf.whole as f64 + (sf.frac as f64 / 4_294_967_296.0);
                                 for r in active.iter_mut() {
                                     if r.lane == lane && r.region == region {
                                         r.source_pos = sf.whole as usize;
+                                        r.source_pos_frac = frac;
                                     }
                                 }
                             }
@@ -1458,19 +1720,44 @@ impl Process for MinstrelProcess {
                             }
                             None => (!any_solo, 1.0),
                         };
+                        let native =
+                            r.clip.sample_rate == 0 || r.clip.sample_rate == host_rate;
                         if active_lane {
-                            let (sl, sr) = r.clip.sample_stereo(r.source_pos);
+                            let (sl, sr) = if native {
+                                r.clip.sample_stereo(r.source_pos)
+                            } else {
+                                r.clip.sample_stereo_cubic(r.source_pos_frac, false)
+                            };
                             sum_l += sl * g;
                             sum_r += sr * g;
                         }
                         r.source_pos += 1;
+                        let step = if native {
+                            1.0
+                        } else {
+                            f64::from(r.clip.sample_rate) / f64::from(host_rate)
+                        };
+                        r.source_pos_frac += step;
                     }
                     l[i] = sum_l;
                     r[i] = sum_r;
                 }
                 *frame_cursor += frames as u64;
             }
-            EngineMode::Song(player) => player.render(l, r, &self.controls),
+            EngineMode::Song(player) => {
+                if host_rate == song::RATE {
+                    player.render(l, r, &self.controls);
+                } else {
+                    self.song_resampler.render(
+                        player,
+                        &self.controls,
+                        song::RATE,
+                        host_rate,
+                        l,
+                        r,
+                    );
+                }
+            }
         }
 
         if let Some(eq_l) = &mut self.eq_l {
@@ -1507,13 +1794,27 @@ impl Process for MinstrelProcess {
             .meters
             .store(pl.max(pr), ((msl + msr) * 0.5).sqrt());
 
-        for i in 0..frames {
-            let base = i * io.channels;
-            if io.channels >= 1 {
-                io.output[base] = l[i];
+        match channels {
+            0 => {}
+            1 => {
+                for i in 0..frames {
+                    out_slice[i] = 0.5 * (l[i] + r[i]);
+                }
             }
-            if io.channels >= 2 {
-                io.output[base + 1] = r[i];
+            2 => {
+                for i in 0..frames {
+                    let base = i * 2;
+                    out_slice[base] = l[i];
+                    out_slice[base + 1] = r[i];
+                }
+            }
+            ch => {
+                for i in 0..frames {
+                    let base = i * ch;
+                    out_slice[base] = l[i];
+                    out_slice[base + 1] = r[i];
+                    out_slice[base + 2..base + ch].fill(0.0);
+                }
             }
         }
     }
@@ -2656,6 +2957,71 @@ mod tests {
             push_bounded_voice(&mut voices, mk(i, None, 0), 100);
             assert_eq!(voices.capacity(), MAX_INTERACTIVE_VOICES);
             assert!(voices.len() <= MAX_INTERACTIVE_VOICES);
+        }
+    }
+
+    #[test]
+    fn linear_clip_resamples_accurately_across_unique_host_sample_rates() {
+        // Generate a 440 Hz stereo sine wave recorded at 44,100 Hz
+        let src_rate = 44_100u32;
+        let frames = 44_100usize; // 1.0 second
+        let sine: Vec<f32> = (0..frames)
+            .map(|n| (std::f32::consts::TAU * 440.0 * (n as f32) / (src_rate as f32)).sin() * 0.5)
+            .collect();
+        let clip = Arc::new(AudioClip::from_planar(src_rate, vec![sine.clone(), sine]).unwrap());
+
+        for host_rate in [22_050u32, 32_000, 48_000, 88_200, 96_000, 192_000, 352_800] {
+            let controls = Arc::new(MinstrelControls::default());
+            let proc = MinstrelProcess::new_linear(Arc::clone(&clip), false, controls);
+            let render_frames = (host_rate as usize) / 2; // 0.5 s = 220 cycles of 440 Hz
+            let mut offline = Offline::new(host_rate, 2, 128, Box::new(proc));
+            let mut out = vec![0.0f32; render_frames * 2];
+            offline.render(&mut out);
+
+            // Count positive-going zero crossings on the left channel to verify true 440 Hz pitch
+            let mut crossings = 0usize;
+            for i in 1..render_frames {
+                let prev = out[(i - 1) * 2];
+                let curr = out[i * 2];
+                assert!(curr.is_finite());
+                if prev <= 0.0 && curr > 0.0 {
+                    crossings += 1;
+                }
+            }
+            assert!(
+                (218..=222).contains(&crossings),
+                "expected ~220 cycles of 440 Hz in 0.5 s at {host_rate} Hz, got {crossings}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_callback_blocks_mono_downmix_and_multichannel_zero_fill() {
+        // L = +0.6, R = +0.2 -> mono downmix = +0.4
+        let clip = Arc::new(
+            AudioClip::from_planar(48_000, vec![vec![0.6; 2_048], vec![0.2; 2_048]]).unwrap(),
+        );
+        let controls = Arc::new(MinstrelControls::default());
+        let mut proc = MinstrelProcess::new_linear(clip, true, controls);
+
+        // Call render_interleaved directly WITHOUT prepare(), passing 1,024 frames (> 128-frame scratch) in mono (1 ch)
+        let mut mono_out = vec![-1.0f32; 1_024];
+        proc.render_interleaved(1_024, 1, &mut mono_out);
+        assert!(
+            mono_out.iter().all(|&x| (x - 0.4).abs() < 1e-4),
+            "expected mono 0.5*(L+R)=0.4 across oversized 1024-frame block, got first={} last={}",
+            mono_out[0],
+            mono_out[1023]
+        );
+
+        // Call with 6-channel (5.1) output: ch 0 = 0.6, ch 1 = 0.2, ch 2..6 = 0.0
+        let mut surr_out = vec![9.0f32; 300 * 6];
+        proc.render_interleaved(300, 6, &mut surr_out);
+        for f in 0..300 {
+            let base = f * 6;
+            assert!((surr_out[base] - 0.6).abs() < 1e-4);
+            assert!((surr_out[base + 1] - 0.2).abs() < 1e-4);
+            assert_eq!(&surr_out[base + 2..base + 6], &[0.0, 0.0, 0.0, 0.0]);
         }
     }
 }

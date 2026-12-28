@@ -45,4 +45,32 @@ fn the_callback_of_a_song_allocates_nothing() {
     }
     assert_eq!(allocation_count() - before, 0);
     assert!(places > 4, "the song hardly moved: {places}");
+
+    // Resampled playback at non-48 kHz host rates (44.1 kHz, 96 kHz, 384 kHz) must ALSO allocate zero bytes!
+    for host_rate in [44_100u32, 96_000, 384_000] {
+        let controls_rs = Arc::new(MinstrelControls::default());
+        let process_rs = song.start(Ending::StartOver, Arc::clone(&controls_rs));
+        let mut offline_rs = Offline::new(host_rate, 2, 128, Box::new(process_rs));
+        offline_rs.render(&mut block); // prime first callback
+
+        let before_rs = allocation_count();
+        let mut energy = 0.0f64;
+        for step in 0..2_000 {
+            if step == 500 {
+                controls_rs.request_stay();
+            } else if step == 1_000 {
+                controls_rs.withdraw_stay();
+            }
+            offline_rs.render(&mut block);
+            for &s in &block {
+                energy += f64::from(s) * f64::from(s);
+            }
+        }
+        assert_eq!(
+            allocation_count() - before_rs,
+            0,
+            "resampled callback allocated at {host_rate} Hz"
+        );
+        assert!(energy > 1.0, "expected audible resampled song at {host_rate} Hz");
+    }
 }

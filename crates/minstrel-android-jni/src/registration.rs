@@ -223,7 +223,7 @@ impl Binding {
             Err(_) => return Status::Failed,
         };
         let mut request = OpenRequest::new(Direction::Output);
-        request.rate = Want::Require(RATE);
+        request.rate = Want::Prefer(RATE);
         request.channels = Want::Require(2);
         stream_status(self.session.open_stream(
             attempt,

@@ -179,6 +179,23 @@ pub unsafe extern "C" fn free_bytes(ptr: *mut u8, len: usize) {
 /// When `ptr` is non-null and `len > 0`, `ptr..ptr.add(len)` must be valid for immutable reads.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn start_sasplay(ptr: *const u8, len: usize, loop_song: bool) -> i32 {
+    // SAFETY: Caller upholds the same pointer validity contract.
+    unsafe { start_sasplay_at_rate(ptr, len, loop_song, SONG_RATE) }
+}
+
+/// Opens a `.sasplay` (format version 2 or 3) archive from linear memory and starts interactive playback
+/// resampled seamlessly to `sample_rate` Hz (for example `AudioContext.sampleRate` at `44_100`, `48_000`, `96_000`, or `192_000` Hz).
+/// Returns the number of scenes on success, or `0` if the pointer is null/empty or the archive is refused.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `ptr..ptr.add(len)` must be valid for immutable reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn start_sasplay_at_rate(
+    ptr: *const u8,
+    len: usize,
+    loop_song: bool,
+    sample_rate: u32,
+) -> i32 {
     if ptr.is_null() || len == 0 {
         return 0;
     }
@@ -186,6 +203,11 @@ pub unsafe extern "C" fn start_sasplay(ptr: *const u8, len: usize, loop_song: bo
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
     let Ok(song) = open_song(bytes) else {
         return 0;
+    };
+    let host_rate = if sample_rate == 0 {
+        SONG_RATE
+    } else {
+        sample_rate
     };
     let count = song.song().scenes.len();
     let song_themes: Vec<u32> = (0..count)
@@ -198,7 +220,7 @@ pub unsafe extern "C" fn start_sasplay(ptr: *const u8, len: usize, loop_song: bo
     };
     let controls = Arc::new(MinstrelControls::default());
     let proc = song.start(ending, Arc::clone(&controls));
-    let runner = WebRunner::new(Box::new(proc), SONG_RATE, 2, MAX_FRAMES as u32);
+    let runner = WebRunner::new(Box::new(proc), host_rate, 2, MAX_FRAMES as u32);
     STATE.set(Some(WebState {
         runner,
         controls,
