@@ -71,6 +71,9 @@ fn the_callback_of_a_song_allocates_nothing() {
             0,
             "resampled callback allocated at {host_rate} Hz"
         );
-        assert!(energy > 1.0, "expected audible resampled song at {host_rate} Hz");
+        assert!(
+            energy > 1.0,
+            "expected audible resampled song at {host_rate} Hz"
+        );
     }
 }

@@ -1,0 +1,23 @@
+[package]
+name = "minstrel-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Multi-instance C-ABI dynamic and static library (cdylib + staticlib) for embedding Minstrel interactive music into Unreal, Unity, Godot, Wwise, FMOD, and custom C/C++ game engines."
+
+[lib]
+name = "minstrel_ffi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+minstrel-engine = { path = "../minstrel-engine" }
+runepact-reader.workspace = true
+wayfinder.workspace = true
+
+[dev-dependencies]
+runecraft-rt = "0.4.1"
+scriptorium-codec.workspace = true
+scriptorium-flac.workspace = true

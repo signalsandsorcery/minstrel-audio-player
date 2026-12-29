@@ -29,12 +29,20 @@ use cantrips::meter::peak_and_mean_square;
 use orrery_time::{Grid, MAX_TICKS, MeterChange, PPQ, TempoChange, TempoMap};
 use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
 use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
-use scriptorium_codec::{decode as decode_wav_aiff, qoa};
+use scriptorium_codec::decode_any_bytes;
+#[cfg(test)]
+use scriptorium_codec::qoa;
 use wayfinder::{
-    BridgeId, BridgeSpec, Director, DirectorAction, RequestAccepted, RequestRefusal, SegmentRef,
-    StayAccepted, StayRefusal, SyncRule, ThemeId, ThemeSpec, TransitionEdge, TransitionGraph,
-    TransitionKind,
+    BridgeId, BridgeSpec, Director, DirectorAction, DirectorState, MacroId, RequestAccepted,
+    RequestRefusal, SegmentRef, StayAccepted, StayRefusal, SyncRule, ThemeId, ThemeSpec,
+    TransitionEdge, TransitionGraph, TransitionKind,
 };
+
+/// Maximum number of discrete stem buses controllable and renderable without RT allocation.
+pub const MAX_STEMS: usize = 16;
+
+/// Maximum number of lock-free continuous macro (RTPC) parameters (`MacroId(0)..MacroId(15)`).
+pub const MAX_MACROS: usize = 16;
 
 /// No Stay command is waiting.
 const STAY_NONE: u32 = 0;
@@ -352,18 +360,14 @@ impl AudioClip {
         })
     }
 
-    /// Decodes WAV, RF64, AIFF, or QOA bytes using `scriptorium-codec`.
+    /// Decodes WAV, RF64, BW64, AIFF, AIFC, FLAC, or QOA bytes using `scriptorium-codec`.
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, PlayerError> {
-        if bytes.len() >= 4 && &bytes[0..4] == b"qoaf" {
-            let decoded = qoa::decode_qoa(bytes).map_err(|e| PlayerError::Decode(e.to_string()))?;
-            return Self::from_planar(decoded.header.sample_rate, decoded.channels);
+        let dec = decode_any_bytes(bytes, 2).map_err(|e| PlayerError::Decode(format!("{e}")))?;
+        let mut channels = Vec::with_capacity(dec.channels);
+        for ch in 0..dec.channels {
+            channels.push(dec.channel(ch).to_vec());
         }
-        let sound = decode_wav_aiff(bytes, 2).map_err(|e| PlayerError::Decode(e.to_string()))?;
-        let mut channels = Vec::with_capacity(usize::from(sound.header.format.channels));
-        for ch in 0..usize::from(sound.header.format.channels) {
-            channels.push(sound.channel(ch).to_vec());
-        }
-        Self::from_planar(sound.header.format.sample_rate.round() as u32, channels)
+        Self::from_planar(dec.sample_rate.round() as u32, channels)
     }
 
     #[inline]
@@ -459,6 +463,15 @@ impl Default for StreamResampler {
 }
 
 impl StreamResampler {
+    fn reset(&mut self) {
+        self.hist_l = [0.0; 4];
+        self.hist_r = [0.0; 4];
+        self.frac = 0.0;
+        self.primed = false;
+        self.buf_pos = 0;
+        self.buf_len = 0;
+    }
+
     #[inline]
     fn pull_one(
         &mut self,
@@ -477,12 +490,14 @@ impl StreamResampler {
         s
     }
 
-    fn render(
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_rate(
         &mut self,
         player: &mut song::SongPlayer,
         controls: &MinstrelControls,
         source_rate: u32,
         host_rate: u32,
+        playback_rate: f64,
         left: &mut [f32],
         right: &mut [f32],
     ) {
@@ -490,7 +505,8 @@ impl StreamResampler {
         if frames == 0 {
             return;
         }
-        let step = f64::from(source_rate.max(1)) / f64::from(host_rate.max(1));
+        let step = (f64::from(source_rate.max(1)) / f64::from(host_rate.max(1)))
+            * playback_rate.clamp(0.125, 4.0);
         if !self.primed {
             let s0 = self.pull_one(player, controls);
             let s1 = self.pull_one(player, controls);
@@ -547,6 +563,26 @@ pub struct MinstrelControls {
     gain_db_bits: AtomicU32,
     /// Whether playback is paused.
     paused: AtomicBool,
+    /// Dynamic varispeed playback rate multiplier (`0.125..=4.0`, stored as `f32::to_bits`).
+    playback_rate_bits: AtomicU32,
+    /// Dialogue ducking attenuation in dB (`-60.0..=0.0`, stored as `f32::to_bits`).
+    dialogue_duck_db_bits: AtomicU32,
+    /// Lock-free per-stem gain multipliers (`0.0..=2.0`).
+    stem_gain_bits: [AtomicU32; MAX_STEMS],
+    /// Lock-free per-stem mute flags.
+    stem_muted: [AtomicBool; MAX_STEMS],
+    /// Lock-free per-stem dialogue ducking weights (`0.0` = exempt, `1.0` = full ducking).
+    stem_duck_weight_bits: [AtomicU32; MAX_STEMS],
+    /// Lock-free macro (RTPC) normalized values (`0.0..=1.0`).
+    macro_bits: [AtomicU32; MAX_MACROS],
+    /// Bitmask of macro indices updated since the last audio block.
+    macro_dirty_mask: AtomicU32,
+    /// Lock-free seek sequence guard (odd while writing, incremented by 2 per seek request).
+    seek_seq: AtomicU32,
+    /// Lower 32 bits of requested seek target frame.
+    seek_low: AtomicU32,
+    /// Upper 32 bits of requested seek target frame.
+    seek_high: AtomicU32,
     /// Pending interactive transition target (`u32::MAX` = none).
     pending_theme: AtomicU32,
     /// Whether the end of the song was asked for and the audio thread has not seen it yet.
@@ -576,6 +612,16 @@ impl Default for MinstrelControls {
         Self {
             gain_db_bits: AtomicU32::new(0.0f32.to_bits()),
             paused: AtomicBool::new(false),
+            playback_rate_bits: AtomicU32::new(1.0f32.to_bits()),
+            dialogue_duck_db_bits: AtomicU32::new(0.0f32.to_bits()),
+            stem_gain_bits: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
+            stem_muted: core::array::from_fn(|_| AtomicBool::new(false)),
+            stem_duck_weight_bits: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
+            macro_bits: core::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            macro_dirty_mask: AtomicU32::new(0),
+            seek_seq: AtomicU32::new(0),
+            seek_low: AtomicU32::new(0),
+            seek_high: AtomicU32::new(0),
             pending_theme: AtomicU32::new(u32::MAX),
             finish: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -598,9 +644,126 @@ impl MinstrelControls {
         self.gain_db_bits.store(db.to_bits(), Ordering::Relaxed);
     }
 
-    /// Pauses or resumes playback.
+    /// Pauses or resumes playback (applied with a clickless ~5 ms fade ramp on the audio thread).
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Returns whether playback is currently set to paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Sets smooth dynamic varispeed playback rate (`0.125..=4.0`; `1.0` is nominal pitch/speed).
+    pub fn set_playback_rate(&self, rate: f32) {
+        if rate.is_finite() {
+            self.playback_rate_bits
+                .store(rate.clamp(0.125, 4.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Reads the target varispeed playback rate (`0.125..=4.0`).
+    pub fn playback_rate(&self) -> f32 {
+        f32::from_bits(self.playback_rate_bits.load(Ordering::Relaxed))
+    }
+
+    /// Sets dialogue ducking attenuation in decibels (`-60.0..=0.0`; `0.0` = no ducking).
+    /// Each stem's attenuation scales by its [`MinstrelControls::set_stem_duck_weight`].
+    pub fn set_dialogue_duck_db(&self, db: f32) {
+        if db.is_finite() {
+            self.dialogue_duck_db_bits
+                .store(db.clamp(-60.0, 0.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Reads the current dialogue ducking target in decibels (`-60.0..=0.0`).
+    pub fn dialogue_duck_db(&self) -> f32 {
+        f32::from_bits(self.dialogue_duck_db_bits.load(Ordering::Relaxed))
+    }
+
+    /// Sets lock-free linear gain (`0.0..=2.0`) for `stem` (`0..MAX_STEMS`).
+    pub fn set_stem_gain(&self, stem: usize, gain: f32) {
+        if let Some(slot) = self.stem_gain_bits.get(stem)
+            && gain.is_finite()
+        {
+            slot.store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Reads linear gain (`0.0..=2.0`) for `stem` (`0..MAX_STEMS`).
+    pub fn stem_gain(&self, stem: usize) -> f32 {
+        self.stem_gain_bits
+            .get(stem)
+            .map_or(1.0, |s| f32::from_bits(s.load(Ordering::Relaxed)))
+    }
+
+    /// Mutes or unmutes `stem` (`0..MAX_STEMS`).
+    pub fn set_stem_muted(&self, stem: usize, muted: bool) {
+        if let Some(slot) = self.stem_muted.get(stem) {
+            slot.store(muted, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns whether `stem` (`0..MAX_STEMS`) is muted.
+    pub fn is_stem_muted(&self, stem: usize) -> bool {
+        self.stem_muted
+            .get(stem)
+            .is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    /// Sets dialogue ducking sensitivity (`0.0..=1.0`) for `stem` (`0..MAX_STEMS`).
+    /// `1.0` applies full dialogue ducking; `0.0` leaves percussion/ambience stems untouched during dialogue.
+    pub fn set_stem_duck_weight(&self, stem: usize, weight: f32) {
+        if let Some(slot) = self.stem_duck_weight_bits.get(stem)
+            && weight.is_finite()
+        {
+            slot.store(weight.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Reads dialogue ducking sensitivity (`0.0..=1.0`) for `stem`.
+    pub fn stem_duck_weight(&self, stem: usize) -> f32 {
+        self.stem_duck_weight_bits
+            .get(stem)
+            .map_or(1.0, |s| f32::from_bits(s.load(Ordering::Relaxed)))
+    }
+
+    /// Sets a continuous Wayfinder macro parameter (`0.0..=1.0`) for `MacroId(0..16)`.
+    pub fn set_macro(&self, id: MacroId, normalized: f32) {
+        let idx = id.0 as usize;
+        if idx < MAX_MACROS && normalized.is_finite() {
+            self.macro_bits[idx].store(normalized.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            self.macro_dirty_mask
+                .fetch_or(1u32 << idx, Ordering::Release);
+        }
+    }
+
+    /// Requests a lock-free transport seek to `frame` (applied on the next audio block).
+    pub fn request_seek(&self, frame: u64) {
+        let seq = self.seek_seq.load(Ordering::Relaxed) & !1;
+        self.seek_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
+        self.seek_low.store(frame as u32, Ordering::SeqCst);
+        self.seek_high.store((frame >> 32) as u32, Ordering::SeqCst);
+        self.seek_seq.store(seq.wrapping_add(2), Ordering::SeqCst);
+    }
+
+    fn poll_seek(&self, last_seen_seq: &mut u32) -> Option<u64> {
+        loop {
+            let s1 = self.seek_seq.load(Ordering::SeqCst);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if s1 == *last_seen_seq {
+                return None;
+            }
+            let lo = u64::from(self.seek_low.load(Ordering::SeqCst));
+            let hi = u64::from(self.seek_high.load(Ordering::SeqCst));
+            if self.seek_seq.load(Ordering::SeqCst) == s1 {
+                *last_seen_seq = s1;
+                return Some((hi << 32) | lo);
+            }
+        }
     }
 
     /// Requests a bar/beat-quantized transition to `theme` (for interactive mode).
@@ -804,10 +967,11 @@ pub struct StemTrack {
     pub control: Arc<StemControl>,
 }
 
-/// Maps `SegmentRef`s to decoded `AudioClip`s for nonlinear playback.
+/// Maps `SegmentRef`s to decoded `AudioClip`s (and optional discrete multi-stem layers) for nonlinear playback.
 #[derive(Clone, Debug, Default)]
 pub struct SegmentBank {
     themes: BTreeMap<ThemeId, Arc<AudioClip>>,
+    theme_stems: BTreeMap<ThemeId, Vec<Arc<AudioClip>>>,
     bridges: BTreeMap<BridgeId, Arc<AudioClip>>,
 }
 
@@ -815,6 +979,23 @@ impl SegmentBank {
     /// Registers a theme audio clip.
     pub fn insert_theme(&mut self, id: ThemeId, clip: Arc<AudioClip>) {
         self.themes.insert(id, clip);
+    }
+
+    /// Registers discrete multi-stem layers for a theme (used by [`MinstrelProcess::render_stem_buses`])
+    /// and automatically stores their summed stereo clip if no summed clip was registered yet.
+    pub fn insert_theme_stems(&mut self, id: ThemeId, stems: Vec<Arc<AudioClip>>) {
+        if !self.themes.contains_key(&id)
+            && let Some(first) = stems.first()
+            && let Ok(mixed) = mix_theme_stems(first.sample_rate.max(1), &stems)
+        {
+            self.themes.insert(id, mixed);
+        }
+        self.theme_stems.insert(id, stems);
+    }
+
+    /// Returns discrete multi-stem clips for `id`, if registered.
+    pub fn theme_stems(&self, id: ThemeId) -> Option<&[Arc<AudioClip>]> {
+        self.theme_stems.get(&id).map(Vec::as_slice)
     }
 
     /// Registers a transition bridge audio clip.
@@ -891,6 +1072,7 @@ struct ActiveVoice {
     clip: Arc<AudioClip>,
     start_frame: u64,
     source_offset: u64,
+    fade_in_frames: u64,
     stop_frame: Option<u64>,
     tail_frames: u64,
 }
@@ -948,14 +1130,36 @@ pub struct MinstrelProcess {
     limiter: Option<Limiter>,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    pause_env: f32,
+    last_out_l: f32,
+    last_out_r: f32,
+    last_stem_l: [f32; MAX_STEMS],
+    last_stem_r: [f32; MAX_STEMS],
+    current_playback_rate: f64,
+    current_duck_lin: f32,
+    rtpc_stem_gains: [f32; MAX_STEMS],
+    last_seek_seq: u32,
 }
 
 impl MinstrelProcess {
     pub(crate) fn with_mode(mode: EngineMode, controls: Arc<MinstrelControls>) -> Self {
+        Self::build_with_rate(mode, controls, song::RATE)
+    }
+
+    fn build_with_rate(mode: EngineMode, controls: Arc<MinstrelControls>, host_rate: u32) -> Self {
+        let paused = controls.is_paused();
+        let rate_mult = f64::from(controls.playback_rate().clamp(0.125, 4.0));
+        let duck_db = controls.dialogue_duck_db();
+        let duck_lin = if duck_db <= -60.0 {
+            0.001
+        } else {
+            10.0f32.powf(duck_db / 20.0)
+        };
+        let last_seek_seq = controls.seek_seq.load(Ordering::Relaxed) & !1;
         Self {
             mode,
             controls,
-            host_rate: song::RATE,
+            host_rate,
             song_resampler: Box::default(),
             fx_config: MasterFxConfig::default(),
             eq_l: None,
@@ -965,6 +1169,15 @@ impl MinstrelProcess {
             limiter: None,
             scratch_l: vec![0.0; 128],
             scratch_r: vec![0.0; 128],
+            pause_env: if paused { 0.0 } else { 1.0 },
+            last_out_l: 0.0,
+            last_out_r: 0.0,
+            last_stem_l: [0.0; MAX_STEMS],
+            last_stem_r: [0.0; MAX_STEMS],
+            current_playback_rate: rate_mult,
+            current_duck_lin: duck_lin,
+            rtpc_stem_gains: [1.0; MAX_STEMS],
+            last_seek_seq,
         }
     }
 
@@ -975,25 +1188,16 @@ impl MinstrelProcess {
         controls: Arc<MinstrelControls>,
     ) -> Self {
         let default_rate = clip.sample_rate.max(1);
-        Self {
-            mode: EngineMode::Linear {
+        Self::build_with_rate(
+            EngineMode::Linear {
                 clip,
                 looping,
                 cursor: 0,
                 frac_cursor: 0.0,
             },
             controls,
-            host_rate: default_rate,
-            song_resampler: Box::default(),
-            fx_config: MasterFxConfig::default(),
-            eq_l: None,
-            eq_r: None,
-            delay: None,
-            gain: None,
-            limiter: None,
-            scratch_l: vec![0.0; 128],
-            scratch_r: vec![0.0; 128],
-        }
+            default_rate,
+        )
     }
 
     /// Creates a Stage 2 multi-stem audio player process with per-stem mute/solo/gain.
@@ -1005,25 +1209,16 @@ impl MinstrelProcess {
         let default_rate = stems
             .first()
             .map_or(song::RATE, |s| s.clip.sample_rate.max(1));
-        Self {
-            mode: EngineMode::MultiStem {
+        Self::build_with_rate(
+            EngineMode::MultiStem {
                 stems,
                 looping,
                 cursor: 0,
                 frac_cursor: 0.0,
             },
             controls,
-            host_rate: default_rate,
-            song_resampler: Box::default(),
-            fx_config: MasterFxConfig::default(),
-            eq_l: None,
-            eq_r: None,
-            delay: None,
-            gain: None,
-            limiter: None,
-            scratch_l: vec![0.0; 128],
-            scratch_r: vec![0.0; 128],
-        }
+            default_rate,
+        )
     }
 
     /// Creates a Stage 3 nonlinear interactive/autonomous player process.
@@ -1036,8 +1231,8 @@ impl MinstrelProcess {
         // One optional Stay adds a reprise: a visit to a scene has one. `with_stay_passes` changes it.
         let mut director = Director::new(graph, seed);
         director.set_stay_limit(1);
-        Self {
-            mode: EngineMode::Interactive {
+        Self::build_with_rate(
+            EngineMode::Interactive {
                 director: Box::new(director),
                 bank,
                 voices: Vec::with_capacity(MAX_INTERACTIVE_VOICES),
@@ -1045,17 +1240,8 @@ impl MinstrelProcess {
                 frame_cursor: 0,
             },
             controls,
-            host_rate: song::RATE,
-            song_resampler: Box::default(),
-            fx_config: MasterFxConfig::default(),
-            eq_l: None,
-            eq_r: None,
-            delay: None,
-            gain: None,
-            limiter: None,
-            scratch_l: vec![0.0; 128],
-            scratch_r: vec![0.0; 128],
-        }
+            song::RATE,
+        )
     }
 
     /// Sets how many Stays one visit to a scene may use (interactive mode; the default is one).
@@ -1087,8 +1273,8 @@ impl MinstrelProcess {
         bank: ArrangementBank,
         controls: Arc<MinstrelControls>,
     ) -> Self {
-        Self {
-            mode: EngineMode::Arrangement {
+        Self::build_with_rate(
+            EngineMode::Arrangement {
                 player: Box::new(player),
                 bank,
                 active: Vec::with_capacity(64),
@@ -1096,17 +1282,8 @@ impl MinstrelProcess {
                 frame_cursor: 0,
             },
             controls,
-            host_rate: song::RATE,
-            song_resampler: Box::default(),
-            fx_config: MasterFxConfig::default(),
-            eq_l: None,
-            eq_r: None,
-            delay: None,
-            gain: None,
-            limiter: None,
-            scratch_l: vec![0.0; 128],
-            scratch_r: vec![0.0; 128],
-        }
+            song::RATE,
+        )
     }
 
     /// Configures optional master FX (`Biquad` + `StereoDelay`) allocated during `prepare()`.
@@ -1188,6 +1365,7 @@ impl MinstrelProcess {
             }
             let combined = mix_theme_stems(rate, &loaded_stems)?;
             bank.insert_theme(id, combined);
+            bank.insert_theme_stems(id, loaded_stems);
 
             theme_specs.push(ThemeSpec {
                 id,
@@ -1370,10 +1548,701 @@ impl MinstrelProcess {
         self.scratch_r.resize(max_frames, 0.0);
     }
 
+    /// Returns the number of discrete stereo stems available for [`MinstrelProcess::render_stem_buses`].
+    pub fn stem_count(&self) -> usize {
+        match &self.mode {
+            EngineMode::Linear { .. } | EngineMode::Song(_) => 1,
+            EngineMode::MultiStem { stems, .. } => stems.len().clamp(1, MAX_STEMS),
+            EngineMode::Interactive { bank, .. } => bank
+                .theme_stems
+                .values()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(1)
+                .clamp(1, MAX_STEMS),
+            EngineMode::Arrangement { bank, .. } => bank.lanes.len().clamp(1, MAX_STEMS),
+        }
+    }
+
+    /// Deterministically seeks playback to `target_frame` (in source/timeline frames).
+    pub fn seek_frame(&mut self, target_frame: u64) {
+        self.song_resampler.reset();
+        match &mut self.mode {
+            EngineMode::Linear {
+                clip,
+                looping,
+                cursor,
+                frac_cursor,
+            } => {
+                let pos = if clip.frames == 0 {
+                    0
+                } else if *looping {
+                    (target_frame % clip.frames as u64) as usize
+                } else {
+                    (target_frame as usize).min(clip.frames)
+                };
+                *cursor = pos;
+                *frac_cursor = pos as f64;
+            }
+            EngineMode::MultiStem {
+                stems,
+                looping,
+                cursor,
+                frac_cursor,
+            } => {
+                let max_frames = stems.iter().map(|s| s.clip.frames).max().unwrap_or(0);
+                let pos = if max_frames == 0 {
+                    0
+                } else if *looping {
+                    (target_frame % max_frames as u64) as usize
+                } else {
+                    (target_frame as usize).min(max_frames)
+                };
+                *cursor = pos;
+                *frac_cursor = pos as f64;
+            }
+            EngineMode::Interactive {
+                director,
+                bank,
+                voices,
+                actions,
+                frame_cursor,
+            } => {
+                voices.clear();
+                actions.clear();
+                director.seek(target_frame, actions);
+                *frame_cursor = target_frame;
+                for act in actions.drain(..) {
+                    if let DirectorAction::StartSegment {
+                        segment,
+                        at_frame,
+                        source_offset_frames,
+                        fade_in_frames,
+                        ..
+                    } = act
+                        && let Some(clip) = bank.get(segment)
+                    {
+                        push_bounded_voice(
+                            voices,
+                            ActiveVoice {
+                                segment,
+                                clip: Arc::clone(clip),
+                                start_frame: at_frame,
+                                source_offset: source_offset_frames,
+                                fade_in_frames,
+                                stop_frame: None,
+                                tail_frames: 0,
+                            },
+                            target_frame,
+                        );
+                    }
+                }
+                let snap = director.snapshot();
+                self.controls.publish(
+                    None,
+                    None,
+                    Some(snap.current_theme),
+                    snap.pending_theme,
+                    snap.held_boundary.is_some(),
+                );
+            }
+            EngineMode::Arrangement {
+                active,
+                frame_cursor,
+                ..
+            } => {
+                active.clear();
+                *frame_cursor = target_frame;
+            }
+            EngineMode::Song(player) => {
+                player.seek(target_frame, &self.controls);
+            }
+        }
+    }
+
+    /// Captures a compact, deterministic save-game checkpoint of the player's playback and director state.
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(b"MNST");
+        out.push(1u8);
+        out.extend_from_slice(&self.current_playback_rate.to_le_bytes());
+        for g in &self.rtpc_stem_gains {
+            out.extend_from_slice(&g.to_le_bytes());
+        }
+        match &self.mode {
+            EngineMode::Linear {
+                cursor,
+                frac_cursor,
+                ..
+            } => {
+                out.push(0);
+                out.extend_from_slice(&(*cursor as u64).to_le_bytes());
+                out.extend_from_slice(&frac_cursor.to_le_bytes());
+            }
+            EngineMode::MultiStem {
+                cursor,
+                frac_cursor,
+                ..
+            } => {
+                out.push(1);
+                out.extend_from_slice(&(*cursor as u64).to_le_bytes());
+                out.extend_from_slice(&frac_cursor.to_le_bytes());
+            }
+            EngineMode::Interactive {
+                director,
+                frame_cursor,
+                ..
+            } => {
+                out.push(2);
+                out.extend_from_slice(&frame_cursor.to_le_bytes());
+                let db = director.snapshot_state().to_bytes();
+                out.extend_from_slice(&(db.len() as u32).to_le_bytes());
+                out.extend_from_slice(&db);
+            }
+            EngineMode::Arrangement { frame_cursor, .. } => {
+                out.push(3);
+                out.extend_from_slice(&frame_cursor.to_le_bytes());
+            }
+            EngineMode::Song(player) => {
+                out.push(4);
+                let sb = player.save_state();
+                out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                out.extend_from_slice(&sb);
+            }
+        }
+        out
+    }
+
+    /// Restores a save-game checkpoint previously captured by [`MinstrelProcess::save_state`].
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), PlayerError> {
+        let header_len = 5 + 8 + MAX_STEMS * 4 + 1;
+        if bytes.len() < header_len || &bytes[0..4] != b"MNST" || bytes[4] != 1 {
+            return Err(PlayerError::Contract(
+                "invalid Minstrel state header".into(),
+            ));
+        }
+        let mut cur = 5usize;
+        let rate_bytes: [u8; 8] = bytes[cur..cur + 8].try_into().unwrap();
+        cur += 8;
+        let saved_rate = f64::from_le_bytes(rate_bytes);
+        if !saved_rate.is_finite() || !(0.125..=4.0).contains(&saved_rate) {
+            return Err(PlayerError::Contract("invalid saved playback rate".into()));
+        }
+        let mut saved_rtpc = [1.0f32; MAX_STEMS];
+        for slot in &mut saved_rtpc {
+            let b: [u8; 4] = bytes[cur..cur + 4].try_into().unwrap();
+            cur += 4;
+            let v = f32::from_le_bytes(b);
+            *slot = if v.is_finite() {
+                v.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
+        }
+        let mode_tag = bytes[cur];
+        cur += 1;
+        let rem = &bytes[cur..];
+
+        match (&mut self.mode, mode_tag) {
+            (
+                EngineMode::Linear {
+                    clip,
+                    cursor,
+                    frac_cursor,
+                    ..
+                },
+                0,
+            ) => {
+                if rem.len() != 16 {
+                    return Err(PlayerError::Contract("bad linear state size".into()));
+                }
+                let c = u64::from_le_bytes(rem[0..8].try_into().unwrap()) as usize;
+                let fc = f64::from_le_bytes(rem[8..16].try_into().unwrap());
+                *cursor = c.min(clip.frames);
+                *frac_cursor = if fc.is_finite() {
+                    fc.max(0.0)
+                } else {
+                    *cursor as f64
+                };
+            }
+            (
+                EngineMode::MultiStem {
+                    stems,
+                    cursor,
+                    frac_cursor,
+                    ..
+                },
+                1,
+            ) => {
+                if rem.len() != 16 {
+                    return Err(PlayerError::Contract("bad multistem state size".into()));
+                }
+                let max_f = stems.iter().map(|s| s.clip.frames).max().unwrap_or(0);
+                let c = u64::from_le_bytes(rem[0..8].try_into().unwrap()) as usize;
+                let fc = f64::from_le_bytes(rem[8..16].try_into().unwrap());
+                *cursor = c.min(max_f);
+                *frac_cursor = if fc.is_finite() {
+                    fc.max(0.0)
+                } else {
+                    *cursor as f64
+                };
+            }
+            (
+                EngineMode::Interactive {
+                    director,
+                    bank,
+                    voices,
+                    actions,
+                    frame_cursor,
+                },
+                2,
+            ) => {
+                if rem.len() < 12 {
+                    return Err(PlayerError::Contract("truncated interactive state".into()));
+                }
+                let fc = u64::from_le_bytes(rem[0..8].try_into().unwrap());
+                let dlen = u32::from_le_bytes(rem[8..12].try_into().unwrap()) as usize;
+                if rem.len() != 12 + dlen {
+                    return Err(PlayerError::Contract("bad interactive state length".into()));
+                }
+                let dstate = DirectorState::from_bytes(&rem[12..])
+                    .map_err(|e| PlayerError::Contract(format!("{e}")))?;
+                actions.clear();
+                director
+                    .restore_state(&dstate, actions)
+                    .map_err(|e| PlayerError::Contract(format!("{e}")))?;
+                voices.clear();
+                *frame_cursor = fc;
+                for act in actions.drain(..) {
+                    if let DirectorAction::StartSegment {
+                        segment,
+                        at_frame,
+                        source_offset_frames,
+                        fade_in_frames,
+                        ..
+                    } = act
+                        && let Some(clip) = bank.get(segment)
+                    {
+                        push_bounded_voice(
+                            voices,
+                            ActiveVoice {
+                                segment,
+                                clip: Arc::clone(clip),
+                                start_frame: at_frame,
+                                source_offset: source_offset_frames,
+                                fade_in_frames,
+                                stop_frame: None,
+                                tail_frames: 0,
+                            },
+                            fc,
+                        );
+                    }
+                }
+                let snap = director.snapshot();
+                self.controls.publish(
+                    None,
+                    None,
+                    Some(snap.current_theme),
+                    snap.pending_theme,
+                    snap.held_boundary.is_some(),
+                );
+            }
+            (
+                EngineMode::Arrangement {
+                    active,
+                    frame_cursor,
+                    ..
+                },
+                3,
+            ) => {
+                if rem.len() != 8 {
+                    return Err(PlayerError::Contract("bad arrangement state size".into()));
+                }
+                active.clear();
+                *frame_cursor = u64::from_le_bytes(rem[0..8].try_into().unwrap());
+            }
+            (EngineMode::Song(player), 4) => {
+                if rem.len() < 4 {
+                    return Err(PlayerError::Contract("truncated song state".into()));
+                }
+                let slen = u32::from_le_bytes(rem[0..4].try_into().unwrap()) as usize;
+                if rem.len() != 4 + slen {
+                    return Err(PlayerError::Contract("bad song state length".into()));
+                }
+                player
+                    .load_state(&rem[4..], &self.controls)
+                    .map_err(PlayerError::Contract)?;
+            }
+            _ => {
+                return Err(PlayerError::Contract(
+                    "checkpoint mode does not match active player mode".into(),
+                ));
+            }
+        }
+        self.song_resampler.reset();
+        self.current_playback_rate = saved_rate;
+        self.controls.set_playback_rate(saved_rate as f32);
+        self.rtpc_stem_gains = saved_rtpc;
+        Ok(())
+    }
+
+    #[inline]
+    fn effective_stem_gain(&self, stem_idx: usize, base_gain: f32) -> f32 {
+        if stem_idx < MAX_STEMS && self.controls.is_stem_muted(stem_idx) {
+            return 0.0;
+        }
+        let ctrl_g = if stem_idx < MAX_STEMS {
+            self.controls.stem_gain(stem_idx).clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let rtpc_g = self.rtpc_stem_gains.get(stem_idx).copied().unwrap_or(1.0);
+        let duck_w = if stem_idx < MAX_STEMS {
+            self.controls.stem_duck_weight(stem_idx).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // Interpolate linear duck attenuation by stem duck weight (`w = 0` -> 1.0, `w = 1` -> `current_duck_lin`).
+        let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
+        base_gain * ctrl_g * rtpc_g * duck
+    }
+
+    fn update_block_envelopes(&mut self) -> bool {
+        if let Some(target_seek) = self.controls.poll_seek(&mut self.last_seek_seq) {
+            self.seek_frame(target_seek);
+        }
+        let target_rate = f64::from(self.controls.playback_rate().clamp(0.125, 4.0));
+        // Smooth ~25% per block toward target playback rate; snap when within 1e-6.
+        if (target_rate - self.current_playback_rate).abs() < 1e-6 {
+            self.current_playback_rate = target_rate;
+        } else {
+            self.current_playback_rate += 0.25 * (target_rate - self.current_playback_rate);
+        }
+
+        let duck_db = self.controls.dialogue_duck_db().clamp(-60.0, 0.0);
+        let target_duck = if duck_db >= -1e-5 {
+            1.0
+        } else if duck_db <= -60.0 {
+            0.001
+        } else {
+            10.0f32.powf(duck_db / 20.0)
+        };
+        if (target_duck - self.current_duck_lin).abs() < 1e-5 {
+            self.current_duck_lin = target_duck;
+        } else {
+            self.current_duck_lin += 0.25 * (target_duck - self.current_duck_lin);
+        }
+
+        let paused = self.controls.paused.load(Ordering::Relaxed);
+        paused && self.pause_env <= 1e-6
+    }
+
+    /// Renders `frames` of discrete stereo stem output buses (`stem_buses[s]` has at least `frames * 2`
+    /// interleaved `[L, R]` samples) for 3D game-engine spatialization with zero real-time heap allocations.
+    pub fn render_stem_buses(&mut self, frames: usize, stem_buses: &mut [&mut [f32]]) {
+        if frames == 0 || stem_buses.is_empty() {
+            return;
+        }
+        for bus in stem_buses.iter_mut() {
+            let clear_n = bus.len().min(frames.saturating_mul(2));
+            bus[..clear_n].fill(0.0);
+        }
+        if self.update_block_envelopes() {
+            self.controls.meters.store(0.0, 0.0);
+            return;
+        }
+        let paused = self.controls.paused.load(Ordering::Relaxed);
+        let ramp_step = 1.0 / ((self.host_rate / 200).max(32) as f32);
+        if paused {
+            // Freeze timeline and leave queued commands untouched while decaying held stem samples clicklessly.
+            let mut peak = 0.0f32;
+            for i in 0..frames {
+                self.pause_env = (self.pause_env - ramp_step).max(0.0);
+                let env = self.pause_env;
+                if env <= 0.0 {
+                    break;
+                }
+                for (s_idx, bus) in stem_buses.iter_mut().enumerate().take(MAX_STEMS) {
+                    if i * 2 + 1 < bus.len() {
+                        let sl = self.last_stem_l[s_idx] * env;
+                        let sr = self.last_stem_r[s_idx] * env;
+                        bus[i * 2] = sl;
+                        bus[i * 2 + 1] = sr;
+                        peak = peak.max(sl.abs()).max(sr.abs());
+                    }
+                }
+            }
+            if self.pause_env <= 0.0 {
+                self.last_stem_l = [0.0; MAX_STEMS];
+                self.last_stem_r = [0.0; MAX_STEMS];
+            }
+            self.controls.meters.store(peak, peak * 0.5);
+            return;
+        }
+        let host_rate = self.host_rate.max(1);
+        let rate_mult = self.current_playback_rate;
+
+        // Precompute per-stem effective gains before mutably borrowing `self.mode`.
+        let mut stem_gains = [0.0f32; MAX_STEMS];
+        for (idx, g) in stem_gains.iter_mut().enumerate() {
+            *g = self.effective_stem_gain(idx, 1.0);
+        }
+
+        match &mut self.mode {
+            EngineMode::MultiStem {
+                stems,
+                looping,
+                cursor,
+                frac_cursor,
+            } => {
+                let any_solo = stems.iter().any(|s| s.control.is_solo());
+                let max_host_frames = stems
+                    .iter()
+                    .map(|s| {
+                        let sr = s.clip.sample_rate.max(1) as f64;
+                        (s.clip.frames as f64) * (host_rate as f64 / sr)
+                    })
+                    .fold(0.0f64, f64::max);
+                for i in 0..frames {
+                    if self.pause_env < 1.0 {
+                        self.pause_env = (self.pause_env + ramp_step).min(1.0);
+                    }
+                    if *frac_cursor >= max_host_frames {
+                        if *looping && max_host_frames > 0.0 {
+                            *frac_cursor %= max_host_frames;
+                        } else {
+                            break;
+                        }
+                    }
+                    let p_env = self.pause_env;
+                    for (s_idx, stem) in stems.iter().enumerate() {
+                        let Some(bus) = stem_buses.get_mut(s_idx) else {
+                            continue;
+                        };
+                        if i * 2 + 1 >= bus.len() {
+                            continue;
+                        }
+                        let active = if any_solo {
+                            stem.control.is_solo()
+                        } else {
+                            !stem.control.is_muted()
+                        };
+                        if !active {
+                            continue;
+                        }
+                        let g = stem.control.gain()
+                            * stem_gains.get(s_idx).copied().unwrap_or(1.0)
+                            * p_env;
+                        let sr = stem.clip.sample_rate.max(1) as f64;
+                        let src_pos = *frac_cursor * (sr / host_rate as f64);
+                        let (sl, sr_s) = stem.clip.sample_stereo_cubic(src_pos, *looping);
+                        bus[i * 2] = sl * g;
+                        bus[i * 2 + 1] = sr_s * g;
+                    }
+                    *frac_cursor += rate_mult;
+                }
+                *cursor = *frac_cursor as usize;
+            }
+            EngineMode::Interactive {
+                director,
+                bank,
+                voices,
+                actions,
+                frame_cursor,
+            } => {
+                // Drain pending macros into director before advancing.
+                let dirty = self.controls.macro_dirty_mask.swap(0, Ordering::AcqRel);
+                if dirty != 0 {
+                    for m_idx in 0..MAX_MACROS {
+                        if (dirty & (1u32 << m_idx)) != 0 {
+                            let val = f32::from_bits(
+                                self.controls.macro_bits[m_idx].load(Ordering::Relaxed),
+                            );
+                            let _ =
+                                director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, 0);
+                        }
+                    }
+                }
+                let target = self.controls.pending_theme.swap(u32::MAX, Ordering::AcqRel);
+                let scene_answer = (target != u32::MAX).then(|| {
+                    SceneCode::from_answer(director.request(ThemeId(target), *frame_cursor))
+                });
+                let stay_answer = match self.controls.stay_command.swap(STAY_NONE, Ordering::AcqRel)
+                {
+                    STAY_NONE => None,
+                    STAY_REQUEST => Some(StayCode::from_stay(director.stay(*frame_cursor))),
+                    _ => Some(StayCode::from_withdrawal(
+                        director.withdraw_stay(*frame_cursor),
+                    )),
+                };
+                let advance_frames = ((frames as f64 * rate_mult).round() as u64).max(1);
+                let block_end = *frame_cursor + advance_frames;
+                actions.clear();
+                director.advance_to(block_end, actions);
+                for act in actions.drain(..) {
+                    match act {
+                        DirectorAction::StartSegment {
+                            segment,
+                            at_frame,
+                            source_offset_frames,
+                            fade_in_frames,
+                            ..
+                        } => {
+                            if let Some(clip) = bank.get(segment) {
+                                push_bounded_voice(
+                                    voices,
+                                    ActiveVoice {
+                                        segment,
+                                        clip: Arc::clone(clip),
+                                        start_frame: at_frame,
+                                        source_offset: source_offset_frames,
+                                        fade_in_frames,
+                                        stop_frame: None,
+                                        tail_frames: 0,
+                                    },
+                                    *frame_cursor,
+                                );
+                            }
+                        }
+                        DirectorAction::StopSegment {
+                            segment,
+                            at_frame,
+                            tail_frames,
+                            ..
+                        } => {
+                            for v in voices.iter_mut() {
+                                if v.segment == segment && v.stop_frame.is_none() {
+                                    v.stop_frame = Some(at_frame);
+                                    v.tail_frames = tail_frames;
+                                }
+                            }
+                        }
+                        DirectorAction::SetMacroParam {
+                            target_node,
+                            param_index: 0,
+                            value,
+                            ..
+                        } if (target_node as usize) < MAX_STEMS && value.is_finite() => {
+                            self.rtpc_stem_gains[target_node as usize] = value.clamp(0.0, 2.0);
+                        }
+                        _ => {}
+                    }
+                }
+                for (idx, g) in stem_gains.iter_mut().enumerate() {
+                    *g = if idx < MAX_STEMS && self.controls.is_stem_muted(idx) {
+                        0.0
+                    } else {
+                        let ctrl_g = self.controls.stem_gain(idx).clamp(0.0, 2.0);
+                        let duck_w = self.controls.stem_duck_weight(idx).clamp(0.0, 1.0);
+                        let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
+                        ctrl_g * self.rtpc_stem_gains[idx] * duck
+                    };
+                }
+                for i in 0..frames {
+                    if paused {
+                        self.pause_env = (self.pause_env - ramp_step).max(0.0);
+                        if self.pause_env <= 0.0 {
+                            break;
+                        }
+                    } else if self.pause_env < 1.0 {
+                        self.pause_env = (self.pause_env + ramp_step).min(1.0);
+                    }
+                    let vf = *frame_cursor as f64 + (i as f64) * rate_mult;
+                    let f = vf as u64;
+                    for v in voices.iter() {
+                        if f < v.start_frame {
+                            continue;
+                        }
+                        let mut env = self.pause_env;
+                        if v.fade_in_frames > 0 && f < v.start_frame + v.fade_in_frames {
+                            env *= ((f - v.start_frame) as f32 / v.fade_in_frames as f32)
+                                .clamp(0.0, 1.0);
+                        }
+                        if let Some(stop) = v.stop_frame
+                            && f >= stop
+                        {
+                            if v.tail_frames == 0 || f >= stop + v.tail_frames {
+                                continue;
+                            }
+                            let elapsed = (f - stop) as f32;
+                            env *= (1.0 - elapsed / v.tail_frames as f32).clamp(0.0, 1.0);
+                        }
+                        let rel_pos = v.source_offset as f64 + (vf - v.start_frame as f64);
+                        match v.segment {
+                            SegmentRef::Theme(tid) => {
+                                if let Some(stems) = bank.theme_stems(tid) {
+                                    for (s_idx, s_clip) in stems.iter().enumerate() {
+                                        if let Some(bus) = stem_buses.get_mut(s_idx)
+                                            && i * 2 + 1 < bus.len()
+                                        {
+                                            let g =
+                                                env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                                            let (sl, sr) =
+                                                s_clip.sample_stereo_cubic(rel_pos, false);
+                                            bus[i * 2] += sl * g;
+                                            bus[i * 2 + 1] += sr * g;
+                                        }
+                                    }
+                                } else if let Some(bus0) = stem_buses.first_mut()
+                                    && i * 2 + 1 < bus0.len()
+                                {
+                                    let g = env * stem_gains[0];
+                                    let (sl, sr) = v.clip.sample_stereo_cubic(rel_pos, false);
+                                    bus0[i * 2] += sl * g;
+                                    bus0[i * 2 + 1] += sr * g;
+                                }
+                            }
+                            SegmentRef::Bridge(_) => {
+                                if let Some(bus0) = stem_buses.first_mut()
+                                    && i * 2 + 1 < bus0.len()
+                                {
+                                    let g = env * stem_gains[0];
+                                    let (sl, sr) = v.clip.sample_stereo_cubic(rel_pos, false);
+                                    bus0[i * 2] += sl * g;
+                                    bus0[i * 2 + 1] += sr * g;
+                                }
+                            }
+                        }
+                    }
+                }
+                voices.retain(|v| match v.stop_frame {
+                    Some(stop) => block_end < stop + v.tail_frames,
+                    None => true,
+                });
+                *frame_cursor = block_end;
+                let now = director.snapshot();
+                self.controls.publish(
+                    stay_answer,
+                    scene_answer,
+                    Some(now.current_theme),
+                    now.pending_theme,
+                    now.held_boundary.is_some(),
+                );
+            }
+            _ => {
+                // Single-bus fallback (`Linear`, `Arrangement`, `Song`): render stereo directly into `stem_buses[0]`.
+                let cap = frames.saturating_mul(2);
+                if stem_buses[0].len() >= cap {
+                    self.render_interleaved(frames, 2, &mut stem_buses[0][..cap]);
+                }
+            }
+        }
+        for (s_idx, bus) in stem_buses.iter().enumerate().take(MAX_STEMS) {
+            let last_base = frames.saturating_sub(1) * 2;
+            if last_base + 1 < bus.len() {
+                self.last_stem_l[s_idx] = bus[last_base];
+                self.last_stem_r[s_idx] = bus[last_base + 1];
+            }
+        }
+    }
+
     /// Renders `frames` of interleaved audio (`channels` per frame) into `output` with zero heap allocations,
     /// automatically slicing blocks larger than internal scratch capacity.
     pub fn render_interleaved(&mut self, frames: usize, channels: usize, output: &mut [f32]) {
-        if self.controls.paused.load(Ordering::Relaxed) || frames == 0 {
+        if frames == 0 {
+            return;
+        }
+        if self.update_block_envelopes() {
             output.fill(0.0);
             self.controls.meters.store(0.0, 0.0);
             return;
@@ -1401,6 +2270,61 @@ impl MinstrelProcess {
 
     fn process_chunk(&mut self, frames: usize, channels: usize, out_slice: &mut [f32]) {
         let host_rate = self.host_rate.max(1);
+        let rate_mult = self.current_playback_rate;
+        let unity_rate = (rate_mult - 1.0).abs() < 1e-6;
+        let paused = self.controls.paused.load(Ordering::Relaxed);
+        let ramp_step = 1.0 / ((host_rate / 200).max(32) as f32);
+
+        if paused {
+            // Freeze timeline cursor and preserve queued scene/stay/macro requests untouched while decaying
+            // the held output sample smoothly to zero over ~5 ms to eliminate pause step clicks.
+            let l = &mut self.scratch_l[..frames];
+            let r = &mut self.scratch_r[..frames];
+            for i in 0..frames {
+                self.pause_env = (self.pause_env - ramp_step).max(0.0);
+                l[i] = self.last_out_l * self.pause_env;
+                r[i] = self.last_out_r * self.pause_env;
+            }
+            if self.pause_env <= 0.0 {
+                self.last_out_l = 0.0;
+                self.last_out_r = 0.0;
+            }
+            let (pl, msl) = peak_and_mean_square(l);
+            let (pr, msr) = peak_and_mean_square(r);
+            self.controls
+                .meters
+                .store(pl.max(pr), ((msl + msr) * 0.5).sqrt());
+            match channels {
+                0 => {}
+                1 => {
+                    for i in 0..frames {
+                        out_slice[i] = 0.5 * (l[i] + r[i]);
+                    }
+                }
+                2 => {
+                    for i in 0..frames {
+                        let base = i * 2;
+                        out_slice[base] = l[i];
+                        out_slice[base + 1] = r[i];
+                    }
+                }
+                ch => {
+                    for i in 0..frames {
+                        let base = i * ch;
+                        out_slice[base] = l[i];
+                        out_slice[base + 1] = r[i];
+                        out_slice[base + 2..base + ch].fill(0.0);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut stem_gains = [0.0f32; MAX_STEMS];
+        for (idx, slot) in stem_gains.iter_mut().enumerate() {
+            *slot = self.effective_stem_gain(idx, 1.0);
+        }
+
         let l = &mut self.scratch_l[..frames];
         let r = &mut self.scratch_r[..frames];
         l.fill(0.0);
@@ -1427,7 +2351,8 @@ impl MinstrelProcess {
                 cursor,
                 frac_cursor,
             } => {
-                if clip.sample_rate == 0 || clip.sample_rate == host_rate {
+                let sg = stem_gains[0];
+                if (clip.sample_rate == 0 || clip.sample_rate == host_rate) && unity_rate {
                     for i in 0..frames {
                         if *cursor >= clip.frames {
                             if *looping && clip.frames > 0 {
@@ -1437,13 +2362,18 @@ impl MinstrelProcess {
                             }
                         }
                         let (sl, sr) = clip.sample_stereo(*cursor);
-                        l[i] = sl;
-                        r[i] = sr;
+                        l[i] = sl * sg;
+                        r[i] = sr * sg;
                         *cursor += 1;
                     }
                     *frac_cursor = *cursor as f64;
                 } else {
-                    let step = f64::from(clip.sample_rate) / f64::from(host_rate);
+                    let base_sr = if clip.sample_rate == 0 {
+                        host_rate
+                    } else {
+                        clip.sample_rate
+                    };
+                    let step = (f64::from(base_sr) / f64::from(host_rate)) * rate_mult;
                     let len_f = clip.frames as f64;
                     for i in 0..frames {
                         if *frac_cursor >= len_f {
@@ -1454,8 +2384,8 @@ impl MinstrelProcess {
                             }
                         }
                         let (sl, sr) = clip.sample_stereo_cubic(*frac_cursor, *looping);
-                        l[i] = sl;
-                        r[i] = sr;
+                        l[i] = sl * sg;
+                        r[i] = sr * sg;
                         *frac_cursor += step;
                     }
                     *cursor = (*frac_cursor as usize).min(clip.frames);
@@ -1467,9 +2397,10 @@ impl MinstrelProcess {
                 cursor,
                 frac_cursor,
             } => {
-                let all_native = stems
-                    .iter()
-                    .all(|s| s.clip.sample_rate == 0 || s.clip.sample_rate == host_rate);
+                let all_native = unity_rate
+                    && stems
+                        .iter()
+                        .all(|s| s.clip.sample_rate == 0 || s.clip.sample_rate == host_rate);
                 let any_solo = stems.iter().any(|s| s.control.is_solo());
                 if all_native {
                     let max_frames = stems.iter().map(|s| s.clip.frames).max().unwrap_or(0);
@@ -1483,14 +2414,15 @@ impl MinstrelProcess {
                         }
                         let mut sum_l = 0.0f32;
                         let mut sum_r = 0.0f32;
-                        for stem in stems.iter() {
+                        for (s_idx, stem) in stems.iter().enumerate() {
                             let active = if any_solo {
                                 stem.control.is_solo()
                             } else {
                                 !stem.control.is_muted()
                             };
                             if active {
-                                let g = stem.control.gain();
+                                let g = stem.control.gain()
+                                    * stem_gains.get(s_idx).copied().unwrap_or(1.0);
                                 let (sl, sr) = stem.clip.sample_stereo(*cursor);
                                 sum_l += sl * g;
                                 sum_r += sr * g;
@@ -1519,14 +2451,15 @@ impl MinstrelProcess {
                         }
                         let mut sum_l = 0.0f32;
                         let mut sum_r = 0.0f32;
-                        for stem in stems.iter() {
+                        for (s_idx, stem) in stems.iter().enumerate() {
                             let active = if any_solo {
                                 stem.control.is_solo()
                             } else {
                                 !stem.control.is_muted()
                             };
                             if active {
-                                let g = stem.control.gain();
+                                let g = stem.control.gain()
+                                    * stem_gains.get(s_idx).copied().unwrap_or(1.0);
                                 let sr = stem.clip.sample_rate.max(1) as f64;
                                 let src_pos = *frac_cursor * (sr / host_rate as f64);
                                 let (sl, sr_s) = stem.clip.sample_stereo_cubic(src_pos, *looping);
@@ -1536,7 +2469,7 @@ impl MinstrelProcess {
                         }
                         l[i] = sum_l;
                         r[i] = sum_r;
-                        *frac_cursor += 1.0;
+                        *frac_cursor += rate_mult;
                     }
                     *cursor = *frac_cursor as usize;
                 }
@@ -1548,6 +2481,19 @@ impl MinstrelProcess {
                 actions,
                 frame_cursor,
             } => {
+                // Drain lock-free RTPC macro updates into Wayfinder before advancing.
+                let dirty = self.controls.macro_dirty_mask.swap(0, Ordering::AcqRel);
+                if dirty != 0 {
+                    for m_idx in 0..MAX_MACROS {
+                        if (dirty & (1u32 << m_idx)) != 0 {
+                            let val = f32::from_bits(
+                                self.controls.macro_bits[m_idx].load(Ordering::Relaxed),
+                            );
+                            let _ =
+                                director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, 0);
+                        }
+                    }
+                }
                 // Nothing of this block has been rendered yet: `frame_cursor` is the first frame that can
                 // still change. Every request is answered; the answers go out with this block's state.
                 let target = self.controls.pending_theme.swap(u32::MAX, Ordering::AcqRel);
@@ -1564,7 +2510,12 @@ impl MinstrelProcess {
                     )),
                 };
                 actions.clear();
-                let block_end = *frame_cursor + frames as u64;
+                let advance_frames = if unity_rate {
+                    frames as u64
+                } else {
+                    ((frames as f64 * rate_mult).round() as u64).max(1)
+                };
+                let block_end = *frame_cursor + advance_frames;
                 director.advance_to(block_end, actions);
 
                 for act in actions.drain(..) {
@@ -1573,6 +2524,8 @@ impl MinstrelProcess {
                             segment,
                             at_frame,
                             source_offset_frames,
+                            fade_in_frames,
+                            ..
                         } => {
                             if let Some(clip) = bank.get(segment) {
                                 push_bounded_voice(
@@ -1582,6 +2535,7 @@ impl MinstrelProcess {
                                         clip: Arc::clone(clip),
                                         start_frame: at_frame,
                                         source_offset: source_offset_frames,
+                                        fade_in_frames,
                                         stop_frame: None,
                                         tail_frames: 0,
                                     },
@@ -1593,6 +2547,7 @@ impl MinstrelProcess {
                             segment,
                             at_frame,
                             tail_frames,
+                            ..
                         } => {
                             for v in voices.iter_mut() {
                                 if v.segment == segment && v.stop_frame.is_none() {
@@ -1601,12 +2556,35 @@ impl MinstrelProcess {
                                 }
                             }
                         }
-                        DirectorAction::SetMacroParam { .. } | _ => {}
+                        DirectorAction::SetMacroParam {
+                            target_node,
+                            param_index: 0,
+                            value,
+                            ..
+                        } if (target_node as usize) < MAX_STEMS && value.is_finite() => {
+                            self.rtpc_stem_gains[target_node as usize] = value.clamp(0.0, 2.0);
+                        }
+                        _ => {}
                     }
+                }
+                for (idx, slot) in stem_gains.iter_mut().enumerate() {
+                    *slot = if idx < MAX_STEMS && self.controls.is_stem_muted(idx) {
+                        0.0
+                    } else {
+                        let ctrl_g = self.controls.stem_gain(idx).clamp(0.0, 2.0);
+                        let duck_w = self.controls.stem_duck_weight(idx).clamp(0.0, 1.0);
+                        let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
+                        ctrl_g * self.rtpc_stem_gains[idx] * duck
+                    };
                 }
 
                 for i in 0..frames {
-                    let f = *frame_cursor + i as u64;
+                    let vf = if unity_rate {
+                        (*frame_cursor + i as u64) as f64
+                    } else {
+                        *frame_cursor as f64 + (i as f64) * rate_mult
+                    };
+                    let f = vf as u64;
                     let mut sum_l = 0.0f32;
                     let mut sum_r = 0.0f32;
                     for v in voices.iter() {
@@ -1614,6 +2592,10 @@ impl MinstrelProcess {
                             continue;
                         }
                         let mut env = 1.0f32;
+                        if v.fade_in_frames > 0 && f < v.start_frame + v.fade_in_frames {
+                            env *= ((f - v.start_frame) as f32 / v.fade_in_frames as f32)
+                                .clamp(0.0, 1.0);
+                        }
                         if let Some(stop) = v.stop_frame
                             && f >= stop
                         {
@@ -1621,12 +2603,34 @@ impl MinstrelProcess {
                                 continue;
                             }
                             let elapsed = (f - stop) as f32;
-                            env = (1.0 - elapsed / v.tail_frames as f32).clamp(0.0, 1.0);
+                            env *= (1.0 - elapsed / v.tail_frames as f32).clamp(0.0, 1.0);
                         }
-                        let clip_pos = (v.source_offset + (f - v.start_frame)) as usize;
-                        let (sl, sr) = v.clip.sample_stereo(clip_pos);
-                        sum_l += sl * env;
-                        sum_r += sr * env;
+                        if let SegmentRef::Theme(tid) = v.segment
+                            && let Some(stems) = bank.theme_stems(tid)
+                        {
+                            let rel_pos = v.source_offset as f64 + (vf - v.start_frame as f64);
+                            for (s_idx, s_clip) in stems.iter().enumerate() {
+                                let g = env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                                let (sl, sr) = if unity_rate {
+                                    s_clip.sample_stereo(rel_pos as usize)
+                                } else {
+                                    s_clip.sample_stereo_cubic(rel_pos, false)
+                                };
+                                sum_l += sl * g;
+                                sum_r += sr * g;
+                            }
+                        } else {
+                            let g = env * stem_gains[0];
+                            let (sl, sr) = if unity_rate {
+                                let clip_pos = (v.source_offset + (f - v.start_frame)) as usize;
+                                v.clip.sample_stereo(clip_pos)
+                            } else {
+                                let rel_pos = v.source_offset as f64 + (vf - v.start_frame as f64);
+                                v.clip.sample_stereo_cubic(rel_pos, false)
+                            };
+                            sum_l += sl * g;
+                            sum_r += sr * g;
+                        }
                     }
                     l[i] = sum_l;
                     r[i] = sum_r;
@@ -1708,8 +2712,8 @@ impl MinstrelProcess {
 
                     let mut sum_l = 0.0f32;
                     let mut sum_r = 0.0f32;
-                    for r in active.iter_mut() {
-                        let (active_lane, g) = match &r.control {
+                    for (r_idx, r) in active.iter_mut().enumerate() {
+                        let (active_lane, g_base) = match &r.control {
                             Some(ctrl) => {
                                 let enabled = if any_solo {
                                     ctrl.is_solo()
@@ -1720,8 +2724,9 @@ impl MinstrelProcess {
                             }
                             None => (!any_solo, 1.0),
                         };
-                        let native =
-                            r.clip.sample_rate == 0 || r.clip.sample_rate == host_rate;
+                        let g = g_base * stem_gains.get(r_idx).copied().unwrap_or(1.0);
+                        let native = unity_rate
+                            && (r.clip.sample_rate == 0 || r.clip.sample_rate == host_rate);
                         if active_lane {
                             let (sl, sr) = if native {
                                 r.clip.sample_stereo(r.source_pos)
@@ -1732,11 +2737,12 @@ impl MinstrelProcess {
                             sum_r += sr * g;
                         }
                         r.source_pos += 1;
-                        let step = if native {
-                            1.0
+                        let base_sr = if r.clip.sample_rate == 0 {
+                            host_rate
                         } else {
-                            f64::from(r.clip.sample_rate) / f64::from(host_rate)
+                            r.clip.sample_rate
                         };
+                        let step = (f64::from(base_sr) / f64::from(host_rate)) * rate_mult;
                         r.source_pos_frac += step;
                     }
                     l[i] = sum_l;
@@ -1745,18 +2751,35 @@ impl MinstrelProcess {
                 *frame_cursor += frames as u64;
             }
             EngineMode::Song(player) => {
-                if host_rate == song::RATE {
+                if host_rate == song::RATE && unity_rate {
                     player.render(l, r, &self.controls);
                 } else {
-                    self.song_resampler.render(
+                    self.song_resampler.render_with_rate(
                         player,
                         &self.controls,
                         song::RATE,
                         host_rate,
+                        rate_mult,
                         l,
                         r,
                     );
                 }
+                let sg = stem_gains[0];
+                if (sg - 1.0).abs() > 1e-6 {
+                    for i in 0..frames {
+                        l[i] *= sg;
+                        r[i] *= sg;
+                    }
+                }
+            }
+        }
+
+        // Apply clickless resume fade-in ramp (bit-exact no-op when `pause_env == 1.0`).
+        if self.pause_env < 1.0 {
+            for i in 0..frames {
+                self.pause_env = (self.pause_env + ramp_step).min(1.0);
+                l[i] *= self.pause_env;
+                r[i] *= self.pause_env;
             }
         }
 
@@ -1793,6 +2816,10 @@ impl MinstrelProcess {
         self.controls
             .meters
             .store(pl.max(pr), ((msl + msr) * 0.5).sqrt());
+        if frames > 0 {
+            self.last_out_l = l[frames - 1];
+            self.last_out_r = r[frames - 1];
+        }
 
         match channels {
             0 => {}
@@ -2927,6 +3954,7 @@ mod tests {
             source_offset: 0,
             stop_frame: stop,
             tail_frames: tail,
+            fade_in_frames: 0,
         };
 
         // Fill pool: voice 0 is already expired at frame 100.

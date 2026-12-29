@@ -187,41 +187,134 @@ fn crc32(bytes: &[u8]) -> u32 {
     })
 }
 
-/// The song with its manifest changed. The manifest is the archive's first member: it grows, and everything behind it
-/// moves.
+/// The song with its manifest changed, keeping stored ZIP members in v3 hands-off play order.
 fn edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
-    const LOCAL: usize = 30 + "manifest.json".len();
+    use std::collections::{BTreeMap, BTreeSet};
+
     let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let old = word(BYTES, 18) as usize;
-    let mut manifest: Value = serde_json::from_slice(&BYTES[LOCAL..LOCAL + old]).unwrap();
-    edit(&mut manifest);
-    let manifest = manifest.to_string();
-    let grown = (manifest.len() - old) as u32;
+    let half = |bytes: &[u8], at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
 
     let end = BYTES.len() - 22;
     let mut directory = word(BYTES, end + 16) as usize;
-    let mut song = [&BYTES[..LOCAL], manifest.as_bytes(), &BYTES[LOCAL + old..]].concat();
-    let mut put = |at: usize, value: u32| song[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    let moved = manifest.len() - old;
-    let sums = |at: usize| {
-        [
-            (at, crc32(manifest.as_bytes())),
-            (at + 4, manifest.len() as u32),
-            (at + 8, manifest.len() as u32),
-        ]
-    };
-    for (at, value) in sums(14).into_iter().chain(sums(directory + moved + 16)) {
-        put(at, value);
-    }
-    put(end + moved + 16, directory as u32 + grown);
+    let mut members: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     while directory < end {
-        let offset = word(BYTES, directory + 42);
-        if offset > 0 {
-            put(directory + moved + 42, offset + grown);
-        }
-        directory += 46 + usize::from(BYTES[directory + 28]);
+        let name_len = usize::from(half(BYTES, directory + 28));
+        let extra_len = usize::from(half(BYTES, directory + 30));
+        let comment_len = usize::from(half(BYTES, directory + 32));
+        let size = word(BYTES, directory + 24) as usize;
+        let local_off = word(BYTES, directory + 42) as usize;
+        let name = std::str::from_utf8(&BYTES[directory + 46..directory + 46 + name_len]).unwrap();
+        let local_name_len = usize::from(half(BYTES, local_off + 26));
+        let local_extra_len = usize::from(half(BYTES, local_off + 28));
+        let data_off = local_off + 30 + local_name_len + local_extra_len;
+        members.insert(name.to_owned(), BYTES[data_off..data_off + size].to_vec());
+        directory += 46 + name_len + extra_len + comment_len;
     }
-    song
+
+    let mut manifest_val: Value =
+        serde_json::from_slice(members.get("manifest.json").unwrap()).unwrap();
+    edit(&mut manifest_val);
+    let manifest_bytes = manifest_val.to_string().into_bytes();
+    members.insert("manifest.json".to_owned(), manifest_bytes);
+
+    let endpoint = |v: &Value| -> Option<String> {
+        (v["kind"].as_str() == Some("scene")).then(|| v["sceneId"].as_str().unwrap().to_owned())
+    };
+    let mut joins: BTreeMap<(Option<String>, Option<String>), String> = BTreeMap::new();
+    for row in manifest_val["edits"]["treatments"].as_array().unwrap() {
+        joins.insert(
+            (endpoint(&row["from"]), endpoint(&row["to"])),
+            row["overlapAsset"].as_str().unwrap().to_owned(),
+        );
+    }
+    let scenes = manifest_val["song"]["scenes"].as_object().unwrap();
+    let assets = manifest_val["assets"].as_object().unwrap();
+    let mut route: Vec<Option<String>> = vec![None];
+    for row in manifest_val["song"]["arrangement"].as_array().unwrap() {
+        route.push(Some(row["scene"].as_str().unwrap().to_owned()));
+    }
+    route.push(None);
+
+    let mut order: Vec<String> = vec!["manifest.json".to_owned()];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for pair in route.windows(2) {
+        if let Some(join_asset) = joins.get(&(pair[0].clone(), pair[1].clone())) {
+            let path = assets[join_asset]["path"].as_str().unwrap().to_owned();
+            if seen.insert(path.clone()) {
+                order.push(path);
+            }
+        }
+        if let Some(scene_id) = &pair[1] {
+            let scene_asset = scenes[scene_id]["asset"].as_str().unwrap();
+            let path = assets[scene_asset]["path"].as_str().unwrap().to_owned();
+            if seen.insert(path.clone()) {
+                order.push(path);
+            }
+        }
+    }
+    let mut rest: Vec<String> = assets
+        .values()
+        .map(|a| a["path"].as_str().unwrap().to_owned())
+        .filter(|p| seen.insert(p.clone()))
+        .collect();
+    rest.sort_unstable();
+    order.extend(rest);
+
+    let mut zip = Vec::new();
+    let mut cd = Vec::new();
+    for name in &order {
+        let data = &members[name];
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        let nlen = name.len() as u16;
+        let local_off = zip.len() as u32;
+
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&nlen.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name.as_bytes());
+        zip.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&nlen.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&local_off.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = zip.len() as u32;
+    let cd_len = cd.len() as u32;
+    let count = order.len() as u16;
+    zip.extend_from_slice(&cd);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&count.to_le_bytes());
+    zip.extend_from_slice(&count.to_le_bytes());
+    zip.extend_from_slice(&cd_len.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
 }
 
 /// The song with its two scenes in turn, `steps` of them.

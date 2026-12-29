@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use runepact_reader::{Clip, Code, Edge, Song};
-pub use runepact_reader::{Limits, RATE, Refusal};
+pub use runepact_reader::{CallbackReadAt, Limits, RATE, ReadAt, ReadAtError, Refusal};
+use runepact_reader::{Clip, Code, Edge, Song, StreamingSong};
 use wayfinder::{
-    BridgeId, DirectorAction, FrameJoin, JoinDirector, PlaceGraph, PlaceSpec, SegmentRef, Step,
-    ThemeId,
+    BridgeId, DirectorAction, FrameJoin, JoinDirector, JoinDirectorState, PlaceGraph, PlaceSpec,
+    SegmentRef, Step, ThemeId,
 };
 
 use crate::{
@@ -44,6 +44,9 @@ pub const fn default_limits() -> Limits {
         DESKTOP
     }
 }
+
+/// Default bounded-RAM LRU decoded-block cache budget for [`open_streaming_song`] (4 MiB).
+pub const DEFAULT_STREAM_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest arrangement this player holds, in steps. The director's graph has a join for every pair of steps, so its
 /// memory grows with the square of their number. 256 take a few megabytes. The format's own exporter writes 32 at most.
@@ -265,9 +268,11 @@ impl PlayableSong {
         // The artist's Stay repeats its passage once in a visit.
         director.set_stay_limit(1);
         let player = SongPlayer {
-            song: Arc::clone(&self.song),
+            backing: SongBacking::Resident {
+                song: Arc::clone(&self.song),
+                clips: Arc::clone(&self.clips),
+            },
             scenes: self.places.clone(),
-            clips: Arc::clone(&self.clips),
             director,
             actions: Vec::with_capacity(8),
             sounds: None,
@@ -277,12 +282,221 @@ impl PlayableSong {
     }
 }
 
+/// A checked `.sasplay` song opened for bounded-RAM VFS/pak streaming via [`open_streaming_song`].
+#[derive(Debug)]
+pub struct StreamingPlayableSong<R: ReadAt> {
+    reader: StreamingSong<R>,
+    places: Vec<usize>,
+    join_edges: Arc<[(Edge, Edge)]>,
+    stop: PlaceGraph,
+    start_over: PlaceGraph,
+}
+
+/// Opens and validates a `.sasplay` song from any random-access [`ReadAt`] source (file, pak archive, or VFS callback)
+/// without loading full audio members into memory. Decoded blocks are cached up to `cache_budget_bytes`
+/// (`0` selects [`DEFAULT_STREAM_CACHE_BYTES`]).
+pub fn open_streaming_song<R: ReadAt>(
+    source: R,
+    cache_budget_bytes: usize,
+) -> Result<StreamingPlayableSong<R>, Refusal> {
+    open_streaming_song_with(source, cache_budget_bytes, &default_limits())
+}
+
+/// [`open_streaming_song`] with custom player [`Limits`].
+pub fn open_streaming_song_with<R: ReadAt>(
+    source: R,
+    cache_budget_bytes: usize,
+    limits: &Limits,
+) -> Result<StreamingPlayableSong<R>, Refusal> {
+    let budget = if cache_budget_bytes == 0 {
+        DEFAULT_STREAM_CACHE_BYTES
+    } else {
+        cache_budget_bytes.max(64 * 1024)
+    };
+    let reader = runepact_reader::open_streaming_with(source, budget, limits)?;
+    let steps = reader.order().len();
+    if steps > MOST_STEPS {
+        return Err(Refusal {
+            code: Some(Code::SongOverPlayerLimit),
+            message: format!(
+                "steps: this song has {steps} steps; this player plays songs of up to {MOST_STEPS}"
+            ),
+        });
+    }
+    let left_out = (0..reader.scenes().len()).filter(|s| !reader.order().contains(s));
+    let places: Vec<usize> = reader.order().iter().copied().chain(left_out).collect();
+    let mut joins = StreamingJoins {
+        reader: &reader,
+        ids: BTreeMap::new(),
+        edges: Vec::new(),
+    };
+    let stop = streaming_graph(&mut joins, &places, 0, Ending::Stop)?;
+    let start_over = streaming_graph(&mut joins, &places, 0, Ending::StartOver)?;
+    let join_edges = joins.edges.into();
+    Ok(StreamingPlayableSong {
+        reader,
+        places,
+        join_edges,
+        stop,
+        start_over,
+    })
+}
+
+struct StreamingJoins<'a, R: ReadAt> {
+    reader: &'a StreamingSong<R>,
+    ids: BTreeMap<(Edge, Edge), BridgeId>,
+    edges: Vec<(Edge, Edge)>,
+}
+
+impl<R: ReadAt> StreamingJoins<'_, R> {
+    fn get(&mut self, from: Edge, to: Edge) -> Option<FrameJoin> {
+        let join = self.reader.join(from, to)?;
+        let frames = join.frames;
+        let clip = (frames > 0).then(|| {
+            let id = *self.ids.entry((from, to)).or_insert_with(|| {
+                self.edges.push((from, to));
+                BridgeId(self.edges.len() as u32 - 1)
+            });
+            (id, frames)
+        });
+        Some(FrameJoin {
+            leave_frame: join.leave_at as u64,
+            clip,
+            enter_frame: join.enter_at as u64,
+        })
+    }
+}
+
+fn streaming_graph<R: ReadAt>(
+    joins: &mut StreamingJoins<'_, R>,
+    places: &[usize],
+    first: usize,
+    ending: Ending,
+) -> Result<PlaceGraph, Refusal> {
+    let reader = joins.reader;
+    let mut pairs = Vec::new();
+    for (from, &leaves) in places.iter().enumerate() {
+        for (to, &enters) in places.iter().enumerate() {
+            if from != to
+                && let Some(join) = joins.get(Some(leaves), Some(enters))
+            {
+                pairs.push((theme(from), theme(to), join));
+            }
+        }
+    }
+    let order_len = reader.order().len();
+    let step = |place: usize| {
+        let last = place + 1 == order_len;
+        let to = match ending {
+            _ if place >= order_len => 0,
+            Ending::Stop if last => return Step::End,
+            Ending::StartOver if last && place == 0 => return Step::Loop,
+            _ if last => 0,
+            _ => place + 1,
+        };
+        let joined = pairs
+            .iter()
+            .any(|(from, into, _)| (*from, *into) == (theme(place), theme(to)));
+        if joined {
+            Step::To(theme(to))
+        } else {
+            Step::End
+        }
+    };
+    let mut specs = Vec::new();
+    for (place, &scene) in places.iter().enumerate() {
+        let frames = reader.scenes()[scene].frames;
+        let stay = reader.stay().filter(|stay| stay.place == place);
+        specs.push(PlaceSpec {
+            id: theme(place),
+            frames,
+            seam: joins
+                .get(Some(scene), Some(scene))
+                .unwrap_or(FrameJoin::cut(frames, 0)),
+            stay: stay.map(|stay| FrameJoin::cut(stay.frames.end as u64, stay.frames.start as u64)),
+            end: joins.get(Some(scene), None),
+            next: step(place),
+        });
+    }
+    let entrance = joins.get(None, Some(places[first]));
+    let silence = reader.final_silence_frames() as u64;
+    PlaceGraph::new(theme(first), entrance, silence, specs, pairs).map_err(|error| Refusal {
+        code: None,
+        message: format!("the song's joins cannot be played: {error:?}"),
+    })
+}
+
+impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
+    /// Consumes this validated streaming song into a [`MinstrelProcess`] that streams decoded blocks through the
+    /// bounded-RAM LRU cache during playback.
+    pub fn into_process(self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
+        let graph = match ending {
+            Ending::Stop => self.stop,
+            Ending::StartOver => self.start_over,
+        };
+        let mut director = JoinDirector::new(graph);
+        director.set_stay_limit(1);
+        let player = SongPlayer {
+            backing: SongBacking::Streaming {
+                reader: Box::new(self.reader),
+                join_edges: self.join_edges,
+                scratch: vec![0.0; 1024],
+            },
+            scenes: self.places,
+            director,
+            actions: Vec::with_capacity(8),
+            sounds: None,
+            frame: 0,
+        };
+        MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
+    }
+}
+
+trait StreamingBacking: Send {
+    fn read_scene_stereo(&mut self, scene_idx: usize, start_frame: u64, out: &mut [f32]);
+    fn read_join_stereo(&mut self, from: Edge, to: Edge, start_frame: u64, out: &mut [f32]);
+}
+
+impl<R: ReadAt + Send> StreamingBacking for StreamingSong<R> {
+    fn read_scene_stereo(&mut self, scene_idx: usize, start_frame: u64, out: &mut [f32]) {
+        let entry_idx = self.scenes()[scene_idx].entry_index;
+        let frames = out.len() / 2;
+        out.fill(0.0);
+        if let Ok(read) = self.read_audio_frames(entry_idx, start_frame, out)
+            && read < frames
+        {
+            out[read * 2..].fill(0.0);
+        }
+    }
+
+    fn read_join_stereo(&mut self, from: Edge, to: Edge, start_frame: u64, out: &mut [f32]) {
+        let frames = out.len() / 2;
+        out.fill(0.0);
+        if let Ok(read) = self.read_join_frames(from, to, start_frame, out)
+            && read < frames
+        {
+            out[read * 2..].fill(0.0);
+        }
+    }
+}
+
+enum SongBacking {
+    Resident {
+        song: Arc<Song>,
+        clips: Arc<[Clip]>,
+    },
+    Streaming {
+        reader: Box<dyn StreamingBacking>,
+        join_edges: Arc<[(Edge, Edge)]>,
+        scratch: Vec<f32>,
+    },
+}
+
 /// Copies what the director names, frame by frame. Nothing is mixed: one segment sounds at a time.
 pub(crate) struct SongPlayer {
-    song: Arc<Song>,
+    backing: SongBacking,
     /// The scene of each place.
     scenes: Vec<usize>,
-    clips: Arc<[Clip]>,
     director: JoinDirector,
     /// Room for the director's actions: at most four come back at once.
     actions: Vec<DirectorAction>,
@@ -338,21 +552,57 @@ impl SongPlayer {
             let room = (left.len() - done) as u64;
             let count = room.min(change.saturating_sub(self.frame)).max(1) as usize;
             if let Some((segment, at)) = &mut self.sounds {
-                let clip = match *segment {
-                    SegmentRef::Theme(place) => {
-                        &self.song.scenes[self.scenes[place.0 as usize]].clip
+                match &mut self.backing {
+                    SongBacking::Resident { song, clips } => {
+                        let clip = match *segment {
+                            SegmentRef::Theme(place) => {
+                                &song.scenes[self.scenes[place.0 as usize]].clip
+                            }
+                            SegmentRef::Bridge(join) => &clips[join.0 as usize],
+                        };
+                        let frames = clip.samples()[*at * 2..(*at + count) * 2]
+                            .as_chunks::<2>()
+                            .0;
+                        let lanes = left[done..].iter_mut().zip(&mut right[done..]);
+                        for ((l, r), frame) in lanes.zip(frames) {
+                            *l = f32::from(frame[0]) / 32_768.0;
+                            *r = f32::from(frame[1]) / 32_768.0;
+                        }
+                        *at += count;
                     }
-                    SegmentRef::Bridge(join) => &self.clips[join.0 as usize],
-                };
-                let frames = clip.samples()[*at * 2..(*at + count) * 2]
-                    .as_chunks::<2>()
-                    .0;
-                let lanes = left[done..].iter_mut().zip(&mut right[done..]);
-                for ((l, r), frame) in lanes.zip(frames) {
-                    *l = f32::from(frame[0]) / 32_768.0;
-                    *r = f32::from(frame[1]) / 32_768.0;
+                    SongBacking::Streaming {
+                        reader,
+                        join_edges,
+                        scratch,
+                    } => {
+                        let chunk_cap = (scratch.len() / 2).max(1);
+                        let mut copied = 0usize;
+                        while copied < count {
+                            let step = (count - copied).min(chunk_cap);
+                            let slice = &mut scratch[..step * 2];
+                            match *segment {
+                                SegmentRef::Theme(place) => {
+                                    let scene_idx = self.scenes[place.0 as usize];
+                                    reader.read_scene_stereo(
+                                        scene_idx,
+                                        (*at + copied) as u64,
+                                        slice,
+                                    );
+                                }
+                                SegmentRef::Bridge(join) => {
+                                    let (from, to) = join_edges[join.0 as usize];
+                                    reader.read_join_stereo(from, to, (*at + copied) as u64, slice);
+                                }
+                            }
+                            for f in 0..step {
+                                left[done + copied + f] = slice[f * 2];
+                                right[done + copied + f] = slice[f * 2 + 1];
+                            }
+                            copied += step;
+                        }
+                        *at += count;
+                    }
                 }
-                *at += count;
             }
             done += count;
             self.frame += count as u64;
@@ -369,5 +619,88 @@ impl SongPlayer {
         if state.end_frame.is_some_and(|end| self.frame >= end) {
             controls.finished.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn seek(&mut self, target_frame: u64, controls: &MinstrelControls) {
+        self.actions.clear();
+        self.director.seek(target_frame, &mut self.actions);
+        self.sounds = None;
+        for action in self.actions.drain(..) {
+            if let DirectorAction::StartSegment {
+                segment,
+                source_offset_frames,
+                ..
+            } = action
+            {
+                self.sounds = Some((segment, source_offset_frames as usize));
+            }
+        }
+        self.frame = target_frame;
+        let state = self.director.snapshot();
+        let ended = state.end_frame.is_some_and(|end| self.frame >= end);
+        controls.finished.store(ended, Ordering::Release);
+        controls.publish(
+            None,
+            None,
+            Some(state.current_theme),
+            state.pending_theme,
+            state.held_boundary.is_some(),
+        );
+    }
+
+    pub(crate) fn save_state(&self) -> Vec<u8> {
+        let dir_bytes = self.director.snapshot_state().to_bytes();
+        let mut out = Vec::with_capacity(dir_bytes.len() + 12);
+        out.extend_from_slice(&self.frame.to_le_bytes());
+        out.extend_from_slice(&(dir_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dir_bytes);
+        out
+    }
+
+    pub(crate) fn load_state(
+        &mut self,
+        bytes: &[u8],
+        controls: &MinstrelControls,
+    ) -> Result<(), String> {
+        if bytes.len() < 12 {
+            return Err("truncated song checkpoint".into());
+        }
+        let frame = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if bytes.len() != 12 + len {
+            return Err("mismatched song checkpoint length".into());
+        }
+        let join_state = JoinDirectorState::from_bytes(&bytes[12..]).map_err(|e| format!("{e}"))?;
+        self.actions.clear();
+        self.director
+            .restore_state(&join_state, &mut self.actions)
+            .map_err(|e| format!("{e}"))?;
+        self.sounds = None;
+        for action in self.actions.drain(..) {
+            if let DirectorAction::StartSegment {
+                segment,
+                source_offset_frames,
+                ..
+            } = action
+            {
+                self.sounds = Some((segment, source_offset_frames as usize));
+            }
+        }
+        self.frame = frame;
+        let state = self.director.snapshot();
+        controls.finished.store(
+            state.end_frame.is_some_and(|end| self.frame >= end),
+            Ordering::Release,
+        );
+        controls.publish(
+            None,
+            None,
+            Some(state.current_theme),
+            state.pending_theme,
+            state.held_boundary.is_some(),
+        );
+        Ok(())
     }
 }
