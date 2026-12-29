@@ -8,6 +8,7 @@
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
 pub mod android_play;
+pub mod charm_host;
 pub mod song;
 
 /// The example of the repository's README is a test.
