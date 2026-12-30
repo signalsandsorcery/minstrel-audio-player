@@ -227,8 +227,61 @@ impl CharmHost {
             self.protected_blocks = self.protected_blocks.saturating_add(1);
         }
 
-        let step = 1.0 / (self.ramp_samples as f32);
+        if !run_charm && self.wet_mix == 0.0 && self.overlay_mix == 0.0 {
+            for i in 0..frames {
+                let d_l = if dry_left[i].is_finite() {
+                    dry_left[i]
+                } else {
+                    0.0
+                };
+                let d_r = if dry_right[i].is_finite() {
+                    dry_right[i]
+                } else {
+                    0.0
+                };
+                out_left[i] = d_l.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                out_right[i] = d_r.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+            }
+            let _ = self.sample_rate_hz;
+            return;
+        }
+
         let half_pi = core::f32::consts::FRAC_PI_2;
+        if self.wet_mix == target_wet && self.overlay_mix == target_overlay {
+            let dry_g = (half_pi * (1.0 - self.wet_mix)).sin();
+            let wet_g = (half_pi * self.wet_mix).sin();
+            let ov_g = (half_pi * self.overlay_mix).sin();
+            for i in 0..frames {
+                let d_l = if dry_left[i].is_finite() {
+                    dry_left[i]
+                } else {
+                    0.0
+                };
+                let d_r = if dry_right[i].is_finite() {
+                    dry_right[i]
+                } else {
+                    0.0
+                };
+                let (w_l, w_r, o_l, o_r) = if non_finite_fault {
+                    (d_l, d_r, 0.0, 0.0)
+                } else {
+                    (
+                        self.wet_left[i],
+                        self.wet_right[i],
+                        self.overlay_left[i],
+                        self.overlay_right[i],
+                    )
+                };
+                let mixed_l = (d_l * dry_g + w_l * wet_g) + o_l * ov_g;
+                let mixed_r = (d_r * dry_g + w_r * wet_g) + o_r * ov_g;
+                out_left[i] = mixed_l.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                out_right[i] = mixed_r.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+            }
+            let _ = self.sample_rate_hz;
+            return;
+        }
+
+        let step = 1.0 / (self.ramp_samples as f32);
         for i in 0..frames {
             self.wet_mix = approach(self.wet_mix, target_wet, step);
             self.overlay_mix = approach(self.overlay_mix, target_overlay, step);
