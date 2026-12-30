@@ -2054,11 +2054,11 @@ impl MinstrelProcess {
                 // Drain pending macros into director before advancing.
                 let dirty = self.controls.macro_dirty_mask.swap(0, Ordering::AcqRel);
                 if dirty != 0 {
-                    for m_idx in 0..MAX_MACROS {
+                    for (m_idx, bits) in
+                        self.controls.macro_bits.iter().enumerate().take(MAX_MACROS)
+                    {
                         if (dirty & (1u32 << m_idx)) != 0 {
-                            let val = f32::from_bits(
-                                self.controls.macro_bits[m_idx].load(Ordering::Relaxed),
-                            );
+                            let val = f32::from_bits(bits.load(Ordering::Relaxed));
                             let _ =
                                 director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, 0);
                         }
@@ -2139,6 +2139,27 @@ impl MinstrelProcess {
                         ctrl_g * self.rtpc_stem_gains[idx] * duck
                     };
                 }
+                type VoiceMeta<'a> = (Option<&'a [Arc<AudioClip>]>, f32, f32);
+                let mut voice_meta: [VoiceMeta<'_>; MAX_INTERACTIVE_VOICES] =
+                    [(None, 0.0, 0.0); MAX_INTERACTIVE_VOICES];
+                let voice_count = voices.len().min(MAX_INTERACTIVE_VOICES);
+                for (slot, v) in voice_meta[..voice_count].iter_mut().zip(voices.iter()) {
+                    let stems = match v.segment {
+                        SegmentRef::Theme(tid) => bank.theme_stems(tid),
+                        SegmentRef::Bridge(_) => None,
+                    };
+                    let inv_fade_in = if v.fade_in_frames > 0 {
+                        1.0 / v.fade_in_frames as f32
+                    } else {
+                        0.0
+                    };
+                    let inv_tail = if v.tail_frames > 0 {
+                        1.0 / v.tail_frames as f32
+                    } else {
+                        0.0
+                    };
+                    *slot = (stems, inv_fade_in, inv_tail);
+                }
                 for i in 0..frames {
                     if paused {
                         self.pause_env = (self.pause_env - ramp_step).max(0.0);
@@ -2150,14 +2171,15 @@ impl MinstrelProcess {
                     }
                     let vf = *frame_cursor as f64 + (i as f64) * rate_mult;
                     let f = vf as u64;
-                    for v in voices.iter() {
+                    for (v, &(stems, inv_fade_in, inv_tail)) in
+                        voices[..voice_count].iter().zip(&voice_meta[..voice_count])
+                    {
                         if f < v.start_frame {
                             continue;
                         }
                         let mut env = self.pause_env;
                         if v.fade_in_frames > 0 && f < v.start_frame + v.fade_in_frames {
-                            env *= ((f - v.start_frame) as f32 / v.fade_in_frames as f32)
-                                .clamp(0.0, 1.0);
+                            env *= ((f - v.start_frame) as f32 * inv_fade_in).clamp(0.0, 1.0);
                         }
                         if let Some(stop) = v.stop_frame
                             && f >= stop
@@ -2166,43 +2188,27 @@ impl MinstrelProcess {
                                 continue;
                             }
                             let elapsed = (f - stop) as f32;
-                            env *= (1.0 - elapsed / v.tail_frames as f32).clamp(0.0, 1.0);
+                            env *= (1.0 - elapsed * inv_tail).clamp(0.0, 1.0);
                         }
                         let rel_pos = v.source_offset as f64 + (vf - v.start_frame as f64);
-                        match v.segment {
-                            SegmentRef::Theme(tid) => {
-                                if let Some(stems) = bank.theme_stems(tid) {
-                                    for (s_idx, s_clip) in stems.iter().enumerate() {
-                                        if let Some(bus) = stem_buses.get_mut(s_idx)
-                                            && i * 2 + 1 < bus.len()
-                                        {
-                                            let g =
-                                                env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
-                                            let (sl, sr) =
-                                                s_clip.sample_stereo_cubic(rel_pos, false);
-                                            bus[i * 2] += sl * g;
-                                            bus[i * 2 + 1] += sr * g;
-                                        }
-                                    }
-                                } else if let Some(bus0) = stem_buses.first_mut()
-                                    && i * 2 + 1 < bus0.len()
+                        if let Some(stems) = stems {
+                            for (s_idx, s_clip) in stems.iter().enumerate() {
+                                if let Some(bus) = stem_buses.get_mut(s_idx)
+                                    && i * 2 + 1 < bus.len()
                                 {
-                                    let g = env * stem_gains[0];
-                                    let (sl, sr) = v.clip.sample_stereo_cubic(rel_pos, false);
-                                    bus0[i * 2] += sl * g;
-                                    bus0[i * 2 + 1] += sr * g;
+                                    let g = env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                                    let (sl, sr) = s_clip.sample_stereo_cubic(rel_pos, false);
+                                    bus[i * 2] += sl * g;
+                                    bus[i * 2 + 1] += sr * g;
                                 }
                             }
-                            SegmentRef::Bridge(_) => {
-                                if let Some(bus0) = stem_buses.first_mut()
-                                    && i * 2 + 1 < bus0.len()
-                                {
-                                    let g = env * stem_gains[0];
-                                    let (sl, sr) = v.clip.sample_stereo_cubic(rel_pos, false);
-                                    bus0[i * 2] += sl * g;
-                                    bus0[i * 2 + 1] += sr * g;
-                                }
-                            }
+                        } else if let Some(bus0) = stem_buses.first_mut()
+                            && i * 2 + 1 < bus0.len()
+                        {
+                            let g = env * stem_gains[0];
+                            let (sl, sr) = v.clip.sample_stereo_cubic(rel_pos, false);
+                            bus0[i * 2] += sl * g;
+                            bus0[i * 2 + 1] += sr * g;
                         }
                     }
                 }
@@ -2485,11 +2491,11 @@ impl MinstrelProcess {
                 // Drain lock-free RTPC macro updates into Wayfinder before advancing.
                 let dirty = self.controls.macro_dirty_mask.swap(0, Ordering::AcqRel);
                 if dirty != 0 {
-                    for m_idx in 0..MAX_MACROS {
+                    for (m_idx, bits) in
+                        self.controls.macro_bits.iter().enumerate().take(MAX_MACROS)
+                    {
                         if (dirty & (1u32 << m_idx)) != 0 {
-                            let val = f32::from_bits(
-                                self.controls.macro_bits[m_idx].load(Ordering::Relaxed),
-                            );
+                            let val = f32::from_bits(bits.load(Ordering::Relaxed));
                             let _ =
                                 director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, 0);
                         }
@@ -2579,6 +2585,28 @@ impl MinstrelProcess {
                     };
                 }
 
+                type VoiceMeta<'a> = (Option<&'a [Arc<AudioClip>]>, f32, f32);
+                let mut voice_meta: [VoiceMeta<'_>; MAX_INTERACTIVE_VOICES] =
+                    [(None, 0.0, 0.0); MAX_INTERACTIVE_VOICES];
+                let voice_count = voices.len().min(MAX_INTERACTIVE_VOICES);
+                for (slot, v) in voice_meta[..voice_count].iter_mut().zip(voices.iter()) {
+                    let stems = match v.segment {
+                        SegmentRef::Theme(tid) => bank.theme_stems(tid),
+                        SegmentRef::Bridge(_) => None,
+                    };
+                    let inv_fade_in = if v.fade_in_frames > 0 {
+                        1.0 / v.fade_in_frames as f32
+                    } else {
+                        0.0
+                    };
+                    let inv_tail = if v.tail_frames > 0 {
+                        1.0 / v.tail_frames as f32
+                    } else {
+                        0.0
+                    };
+                    *slot = (stems, inv_fade_in, inv_tail);
+                }
+
                 for i in 0..frames {
                     let vf = if unity_rate {
                         (*frame_cursor + i as u64) as f64
@@ -2588,14 +2616,15 @@ impl MinstrelProcess {
                     let f = vf as u64;
                     let mut sum_l = 0.0f32;
                     let mut sum_r = 0.0f32;
-                    for v in voices.iter() {
+                    for (v, &(stems, inv_fade_in, inv_tail)) in
+                        voices[..voice_count].iter().zip(&voice_meta[..voice_count])
+                    {
                         if f < v.start_frame {
                             continue;
                         }
                         let mut env = 1.0f32;
                         if v.fade_in_frames > 0 && f < v.start_frame + v.fade_in_frames {
-                            env *= ((f - v.start_frame) as f32 / v.fade_in_frames as f32)
-                                .clamp(0.0, 1.0);
+                            env *= ((f - v.start_frame) as f32 * inv_fade_in).clamp(0.0, 1.0);
                         }
                         if let Some(stop) = v.stop_frame
                             && f >= stop
@@ -2604,11 +2633,9 @@ impl MinstrelProcess {
                                 continue;
                             }
                             let elapsed = (f - stop) as f32;
-                            env *= (1.0 - elapsed / v.tail_frames as f32).clamp(0.0, 1.0);
+                            env *= (1.0 - elapsed * inv_tail).clamp(0.0, 1.0);
                         }
-                        if let SegmentRef::Theme(tid) = v.segment
-                            && let Some(stems) = bank.theme_stems(tid)
-                        {
+                        if let Some(stems) = stems {
                             let rel_pos = v.source_offset as f64 + (vf - v.start_frame as f64);
                             for (s_idx, s_clip) in stems.iter().enumerate() {
                                 let g = env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
