@@ -2,7 +2,7 @@
 //! non-finite sample, no replayed block, no step that the song itself does not have.
 
 use minstrel_engine::charm_host::{
-    CharmHost, CharmLookaheadFrame, CharmQualityTier, CharmShedReason, HostedCharm,
+    CharmHost, CharmLookaheadFrame, CharmQualityTier, CharmShedReason, HostedCharm, ThermalPressure,
 };
 
 const RATE: u32 = 48_000;
@@ -87,8 +87,16 @@ impl Rig {
             milli_bpm: 120_000,
             vocal_occupied: false,
         };
-        self.host
-            .process_block(charm, &frame, &dry, &dry, &mut l, &mut r, cpu, false);
+        self.host.process_block(
+            charm,
+            &frame,
+            &dry,
+            &dry,
+            &mut l,
+            &mut r,
+            cpu,
+            ThermalPressure::Nominal,
+        );
         assert!(
             l.iter().chain(&r).all(|s| s.is_finite()),
             "non-finite at frame {}",
@@ -202,18 +210,90 @@ fn a_hot_device_reduces_the_charm_until_it_has_cooled_down() {
         vocal_occupied: false,
     };
     let (dry, mut l, mut r) = (vec![0.1; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]);
-    let mut seconds = |host: &mut CharmHost, count: usize, hot: bool| {
+    let mut seconds = |host: &mut CharmHost, count: usize, hot: ThermalPressure| {
         for _ in 0..count * RATE as usize / BLOCK {
             host.process_block(&mut charm, &frame, &dry, &dry, &mut l, &mut r, 5.0, hot);
         }
         (host.status().quality_tier, host.status().shed_reason)
     };
     let reduced = (CharmQualityTier::Reduced, Some(CharmShedReason::Thermal));
-    assert_eq!(seconds(&mut host, 1, true), reduced);
+    assert_eq!(seconds(&mut host, 1, ThermalPressure::Serious), reduced);
     assert_eq!(
-        seconds(&mut host, 15, true),
+        seconds(&mut host, 15, ThermalPressure::Serious),
         reduced,
         "still hot after the cooldown"
     );
-    assert_eq!(seconds(&mut host, 1, false), (CharmQualityTier::Full, None));
+    assert_eq!(
+        seconds(&mut host, 1, ThermalPressure::Nominal),
+        (CharmQualityTier::Full, None)
+    );
+    let bypassed = (CharmQualityTier::BypassDsp, Some(CharmShedReason::Thermal));
+    assert_eq!(seconds(&mut host, 1, ThermalPressure::Critical), bypassed);
+    assert_eq!(seconds(&mut host, 9, ThermalPressure::Nominal), bypassed);
+    assert_eq!(
+        seconds(&mut host, 2, ThermalPressure::Nominal),
+        (CharmQualityTier::Full, None)
+    );
+}
+
+/// Twelve seconds of low load: longer than the cooldown.
+const COOLED_DOWN: usize = 12 * RATE as usize / BLOCK;
+
+fn stays_off_until_switched_on(rig: &mut Rig, charm: &mut Probe, reason: CharmShedReason) {
+    let runs = charm.runs;
+    rig.blocks(charm, COOLED_DOWN, 5.0);
+    rig.host.set_enabled(true);
+    rig.blocks(charm, 10, 5.0);
+    let status = rig.host.status();
+    assert_eq!((status.latched, status.shed_reason), (true, Some(reason)));
+    assert_eq!(charm.runs, runs, "tried again without being asked");
+
+    rig.host.set_enabled(false);
+    rig.host.set_enabled(true);
+    rig.blocks(charm, 40, 5.0);
+    let status = rig.host.status();
+    assert_eq!((status.latched, status.shed_reason), (false, None));
+    assert_eq!(status.quality_tier, CharmQualityTier::Full);
+    assert_eq!(charm.runs, runs + 40);
+    rig.assert_no_step();
+}
+
+#[test]
+fn a_missed_deadline_keeps_a_charm_off() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.blocks(&mut charm, 1, 101.0);
+    stays_off_until_switched_on(&mut rig, &mut charm, CharmShedReason::MissedLookahead);
+}
+
+#[test]
+fn a_non_finite_sample_keeps_a_charm_off() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    charm.nan = true;
+    rig.blocks(&mut charm, 1, 10.0);
+    charm.nan = false;
+    stays_off_until_switched_on(&mut rig, &mut charm, CharmShedReason::NonFiniteOutput);
+}
+
+#[test]
+fn a_block_longer_than_promised_keeps_a_charm_off() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.block(&mut charm, 4096, 10.0);
+    stays_off_until_switched_on(&mut rig, &mut charm, CharmShedReason::OversizedBlock);
+}
+
+#[test]
+fn a_charm_shed_early_for_load_comes_back_by_itself() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 60, 90.0);
+    let status = rig.host.status();
+    assert_eq!(
+        (status.quality_tier, status.latched),
+        (CharmQualityTier::BypassDsp, false)
+    );
+    rig.blocks(&mut charm, COOLED_DOWN, 5.0);
+    assert_eq!(rig.host.status().quality_tier, CharmQualityTier::Full);
+    rig.assert_no_step();
 }

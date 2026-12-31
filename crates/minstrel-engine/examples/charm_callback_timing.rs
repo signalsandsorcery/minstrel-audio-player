@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use minstrel_engine::charm_host::{
-    BeatrifyCharm, CharmHost, CharmLookaheadFrame, CharmQualityTier, HostedCharm,
+    BeatrifyCharm, CharmHost, CharmLookaheadFrame, CharmQualityTier, HostedCharm, ThermalPressure,
 };
 use runecraft_rt::alloc_guard::{GuardedAlloc, allocation_count};
 
@@ -106,7 +106,14 @@ fn run(name: &str, seconds: usize, frames: usize, script: Script) {
         let at = block * frames % (dry.len() - frames);
         let song = &dry[at..at + frames];
         host.process_block(
-            &mut charm, &frame, song, song, &mut left, &mut right, cpu, false,
+            &mut charm,
+            &frame,
+            song,
+            song,
+            &mut left,
+            &mut right,
+            cpu,
+            ThermalPressure::Nominal,
         );
         let end = Instant::now();
         let spent = end - woke;
@@ -177,7 +184,14 @@ fn back_to_back(frames: usize) {
     ] {
         for _ in 0..200 {
             host.process_block(
-                &mut charm, &frame, &dry, &dry, &mut left, &mut right, load, false,
+                &mut charm,
+                &frame,
+                &dry,
+                &dry,
+                &mut left,
+                &mut right,
+                load,
+                ThermalPressure::Nominal,
             );
         }
         assert_eq!(format!("{:?}", host.status().quality_tier), name);
@@ -193,7 +207,7 @@ fn back_to_back(frames: usize) {
                     &mut left,
                     &mut right,
                     load,
-                    false,
+                    ThermalPressure::Nominal,
                 );
             }
             nanos.push(start.elapsed().as_nanos() as u64 / 200);

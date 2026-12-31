@@ -35,6 +35,18 @@ pub enum CharmShedReason {
     OversizedBlock,
 }
 
+/// How hot the device says it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThermalPressure {
+    /// No reason to save work.
+    #[default]
+    Nominal,
+    /// The charm runs reduced.
+    Serious,
+    /// The charm stops; the song goes on alone.
+    Critical,
+}
+
 /// Rational lookahead musical frame passed to charms on each block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CharmLookaheadFrame {
@@ -55,6 +67,8 @@ pub struct CharmStatusSnapshot {
     pub quality_tier: CharmQualityTier,
     /// Last downgrade reason, if any.
     pub shed_reason: Option<CharmShedReason>,
+    /// The charm broke a hard limit and stays off until it is switched off and on again.
+    pub latched: bool,
     /// Smoothed CPU usage percentage (`0..=1000`).
     pub ewma_cpu_pct: u16,
     /// Number of blocks where shedding protected the base dry rail.
@@ -92,7 +106,10 @@ pub trait HostedCharm {
 /// faded instead.
 ///
 /// The host cannot interrupt a charm: a call that stalls makes its own callback
-/// late. The host only sees to it that the next callbacks are on time.
+/// late. The host only sees to it that the next callbacks are on time. So a charm
+/// that missed a deadline, made a non-finite sample or met a block longer than
+/// promised is not tried again until [`CharmHost::set_enabled`] switches it off
+/// and on. One that was shed early, for load or heat, comes back by itself.
 pub struct CharmHost {
     ramp_samples: usize,
     cooldown_samples: usize,
@@ -104,6 +121,7 @@ pub struct CharmHost {
     ewma_cpu_pct: f32,
     cooldown_remaining: usize,
     protected_blocks: u64,
+    latched: bool,
     /// The charm has not been told yet that its overlays are shed: they still fade.
     shed_pending: bool,
     /// Last output and last dry sample of each side.
@@ -137,6 +155,7 @@ impl CharmHost {
             ewma_cpu_pct: 0.0,
             cooldown_remaining: 0,
             protected_blocks: 0,
+            latched: false,
             shed_pending: false,
             last_out: [0.0; 2],
             last_dry: [0.0; 2],
@@ -150,7 +169,14 @@ impl CharmHost {
     }
 
     /// Toggles the charm on or off; output ramps smoothly over 50 ms.
+    ///
+    /// Going from off to on also gives a charm that was stopped for a fault a new chance.
     pub fn set_enabled(&mut self, enabled: bool) {
+        if enabled && !self.enabled && self.latched {
+            self.latched = false;
+            self.cooldown_remaining = 0;
+            self.ewma_cpu_pct = 0.0;
+        }
         self.enabled = enabled;
     }
 
@@ -159,6 +185,7 @@ impl CharmHost {
         CharmStatusSnapshot {
             quality_tier: self.tier,
             shed_reason: self.shed_reason,
+            latched: self.latched,
             ewma_cpu_pct: self.ewma_cpu_pct.clamp(0.0, 1000.0) as u16,
             protected_blocks: self.protected_blocks,
             wet_mix_permille: (self.wet_mix.clamp(0.0, 1.0) * 1000.0) as u16,
@@ -180,7 +207,7 @@ impl CharmHost {
         out_left: &mut [f32],
         out_right: &mut [f32],
         measured_cpu_pct: f32,
-        thermal_serious: bool,
+        thermal: ThermalPressure,
     ) {
         let frames = dry_left
             .len()
@@ -199,13 +226,9 @@ impl CharmHost {
         };
         self.ewma_cpu_pct = 0.85 * self.ewma_cpu_pct + 0.15 * clamped_cpu;
 
-        let mut desired_tier = self.update_tier(charm, clamped_cpu, thermal_serious, frames);
-        if frames > self.wet_left.len() {
-            self.force_tier(
-                charm,
-                CharmQualityTier::BypassDsp,
-                CharmShedReason::OversizedBlock,
-            );
+        let mut desired_tier = self.update_tier(charm, clamped_cpu, thermal, frames);
+        if frames > self.wet_left.len() && !self.latched {
+            self.latch(charm, CharmShedReason::OversizedBlock);
             desired_tier = self.tier;
         }
         let audible = self.wet_mix > 0.0 || self.overlay_mix > 0.0;
@@ -238,11 +261,7 @@ impl CharmHost {
                 }
             }
             if non_finite_fault {
-                self.force_tier(
-                    charm,
-                    CharmQualityTier::BypassDsp,
-                    CharmShedReason::NonFiniteOutput,
-                );
+                self.latch(charm, CharmShedReason::NonFiniteOutput);
             }
         }
 
@@ -330,6 +349,12 @@ impl CharmHost {
         }
     }
 
+    /// Stops a charm that broke a hard limit.
+    fn latch<C: HostedCharm>(&mut self, charm: &mut C, reason: CharmShedReason) {
+        self.latched = true;
+        self.force_tier(charm, CharmQualityTier::BypassDsp, reason);
+    }
+
     fn force_tier<C: HostedCharm>(
         &mut self,
         charm: &mut C,
@@ -349,24 +374,26 @@ impl CharmHost {
         &mut self,
         charm: &mut C,
         block_cpu_pct: f32,
-        thermal_serious: bool,
+        thermal: ThermalPressure,
         frames: usize,
     ) -> CharmQualityTier {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining = self.cooldown_remaining.saturating_sub(frames);
         }
 
-        // Immediate emergency bypass on severe single-block overrun.
-        if block_cpu_pct > 100.0 {
-            self.force_tier(
-                charm,
-                CharmQualityTier::BypassDsp,
-                CharmShedReason::MissedLookahead,
-            );
+        if self.latched {
             return self.tier;
         }
 
-        if self.ewma_cpu_pct > 70.0 {
+        // Immediate emergency bypass on severe single-block overrun.
+        if block_cpu_pct > 100.0 {
+            self.latch(charm, CharmShedReason::MissedLookahead);
+            return self.tier;
+        }
+
+        if thermal == ThermalPressure::Critical {
+            self.force_tier(charm, CharmQualityTier::BypassDsp, CharmShedReason::Thermal);
+        } else if self.ewma_cpu_pct > 70.0 {
             self.force_tier(
                 charm,
                 CharmQualityTier::BypassDsp,
@@ -378,13 +405,13 @@ impl CharmHost {
                 CharmQualityTier::ShedOverlays,
                 CharmShedReason::CpuBudget,
             );
-        } else if (self.ewma_cpu_pct > 45.0 || thermal_serious)
+        } else if (self.ewma_cpu_pct > 45.0 || thermal == ThermalPressure::Serious)
             && self.tier < CharmQualityTier::Reduced
         {
             self.force_tier(
                 charm,
                 CharmQualityTier::Reduced,
-                if thermal_serious {
+                if thermal == ThermalPressure::Serious {
                     CharmShedReason::Thermal
                 } else {
                     CharmShedReason::CpuBudget
@@ -392,7 +419,7 @@ impl CharmHost {
             );
         } else if self.cooldown_remaining == 0
             && self.ewma_cpu_pct < 30.0
-            && !thermal_serious
+            && thermal == ThermalPressure::Nominal
             && self.tier != CharmQualityTier::Full
         {
             self.tier = CharmQualityTier::Full;
@@ -612,7 +639,7 @@ mod tests {
             &mut out_l,
             &mut out_r,
             15.0,
-            false,
+            ThermalPressure::Nominal,
         );
         assert_eq!(host.status().quality_tier, CharmQualityTier::Full);
 
@@ -626,7 +653,7 @@ mod tests {
                 &mut out_l,
                 &mut out_r,
                 55.0,
-                false,
+                ThermalPressure::Nominal,
             );
         }
         assert_eq!(host.status().quality_tier, CharmQualityTier::Reduced);
@@ -641,7 +668,7 @@ mod tests {
                 &mut out_l,
                 &mut out_r,
                 66.0,
-                false,
+                ThermalPressure::Nominal,
             );
         }
         assert_eq!(host.status().quality_tier, CharmQualityTier::ShedOverlays);
@@ -655,7 +682,7 @@ mod tests {
             &mut out_l,
             &mut out_r,
             10.0,
-            false,
+            ThermalPressure::Nominal,
         );
         assert_eq!(host.status().quality_tier, CharmQualityTier::ShedOverlays);
 
@@ -669,7 +696,7 @@ mod tests {
                 &mut out_l,
                 &mut out_r,
                 10.0,
-                false,
+                ThermalPressure::Nominal,
             );
         }
         assert_eq!(host.status().quality_tier, CharmQualityTier::Full);
@@ -696,7 +723,7 @@ mod tests {
                 &mut out_l,
                 &mut out_r,
                 cpu,
-                false,
+                ThermalPressure::Nominal,
             );
             for i in 0..128 {
                 assert!(out_l[i].is_finite());
@@ -729,7 +756,7 @@ mod tests {
             &mut out_l,
             &mut out_r,
             10.0,
-            false,
+            ThermalPressure::Nominal,
         );
         assert!((out_l[0] - 0.3).abs() < 1e-4);
 
@@ -741,7 +768,7 @@ mod tests {
             &mut out_l,
             &mut out_r,
             10.0,
-            false,
+            ThermalPressure::Nominal,
         );
         assert!(out_l[0] < 0.25);
 
@@ -756,7 +783,7 @@ mod tests {
                 &mut out_l,
                 &mut out_r,
                 10.0,
-                false,
+                ThermalPressure::Nominal,
             );
             let now = host.status().wet_mix_permille;
             assert!(now <= prev);
