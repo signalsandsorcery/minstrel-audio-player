@@ -353,6 +353,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "minstrel-fetch"
+version = "0.1.0"
+dependencies = [
+ "minstrel-engine",
+ "runepact-reader",
+ "runepact-writer",
+]
+
+[[package]]
 name = "minstrel-ffi"
 version = "0.1.0"
 dependencies = [
@@ -520,6 +529,18 @@ name = "runepact-reader"
 version = "0.1.0"
 source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=c37eeb5ab7a52d0f7772613696bc128d3a5ac0ac#c37eeb5ab7a52d0f7772613696bc128d3a5ac0ac"
 dependencies = [
+ "scriptorium-codec",
+ "scriptorium-flac",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "runepact-writer"
+version = "0.1.0"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=c37eeb5ab7a52d0f7772613696bc128d3a5ac0ac#c37eeb5ab7a52d0f7772613696bc128d3a5ac0ac"
+dependencies = [
+ "runepact-reader",
  "scriptorium-codec",
  "scriptorium-flac",
  "serde_json",

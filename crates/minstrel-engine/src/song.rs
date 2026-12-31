@@ -308,12 +308,37 @@ pub fn open_streaming_song_with<R: ReadAt>(
     cache_budget_bytes: usize,
     limits: &Limits,
 ) -> Result<StreamingPlayableSong<R>, Refusal> {
+    open_streaming_impl(source, cache_budget_bytes, limits, false)
+}
+
+/// Opens a song that is still arriving: its directory and manifest are read and checked now, and each piece of its sound when
+/// playback comes to it. Rendering then waits for `source`, so render ahead on a thread of your own, never in an audio
+/// callback. A piece that `source` cannot give, or that is damaged, sounds as silence: ask your source after each block
+/// whether it is still well, and stop if it is not.
+pub fn open_arriving_song_with<R: ReadAt>(
+    source: R,
+    cache_budget_bytes: usize,
+    limits: &Limits,
+) -> Result<StreamingPlayableSong<R>, Refusal> {
+    open_streaming_impl(source, cache_budget_bytes, limits, true)
+}
+
+fn open_streaming_impl<R: ReadAt>(
+    source: R,
+    cache_budget_bytes: usize,
+    limits: &Limits,
+    arriving: bool,
+) -> Result<StreamingPlayableSong<R>, Refusal> {
     let budget = if cache_budget_bytes == 0 {
         DEFAULT_STREAM_CACHE_BYTES
     } else {
         cache_budget_bytes.max(64 * 1024)
     };
-    let reader = runepact_reader::open_streaming_with(source, budget, limits)?;
+    let reader = if arriving {
+        runepact_reader::open_streaming_lazy_with(source, budget, limits)?
+    } else {
+        runepact_reader::open_streaming_with(source, budget, limits)?
+    };
     let steps = reader.order().len();
     if steps > MOST_STEPS {
         return Err(Refusal {
