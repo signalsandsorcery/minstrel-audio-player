@@ -1,0 +1,219 @@
+//! What a listener hears while a charm is stopped, shed or switched off: no
+//! non-finite sample, no replayed block, no step that the song itself does not have.
+
+use minstrel_engine::charm_host::{
+    CharmHost, CharmLookaheadFrame, CharmQualityTier, CharmShedReason, HostedCharm,
+};
+
+const RATE: u32 = 48_000;
+const BLOCK: usize = 128;
+
+/// Turns the song down by a fixed gain, adds a steady overlay, and fails on request.
+struct Probe {
+    gain: f32,
+    overlay: f32,
+    nan: bool,
+    runs: u32,
+    tier: CharmQualityTier,
+}
+
+impl Probe {
+    fn new(gain: f32, overlay: f32) -> Self {
+        Self {
+            gain,
+            overlay,
+            nan: false,
+            runs: 0,
+            tier: CharmQualityTier::Full,
+        }
+    }
+}
+
+impl HostedCharm for Probe {
+    fn set_quality(&mut self, tier: CharmQualityTier) {
+        self.tier = tier;
+    }
+
+    fn process_block(
+        &mut self,
+        _frame: &CharmLookaheadFrame,
+        song_left: &mut [f32],
+        song_right: &mut [f32],
+        overlay_left: &mut [f32],
+        overlay_right: &mut [f32],
+    ) {
+        self.runs += 1;
+        for s in song_left.iter_mut().chain(song_right.iter_mut()) {
+            *s *= self.gain;
+        }
+        if self.tier < CharmQualityTier::ShedOverlays {
+            overlay_left.fill(self.overlay);
+            overlay_right.fill(self.overlay);
+        }
+        if self.nan {
+            song_left[0] = f32::NAN;
+            overlay_right[0] = f32::INFINITY;
+        }
+    }
+}
+
+/// A slow sine, so every step in the output that is not the song's own stands out.
+struct Rig {
+    host: CharmHost,
+    at: usize,
+    out: Vec<f32>,
+    dry: Vec<f32>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            host: CharmHost::new(RATE, BLOCK),
+            at: 0,
+            out: Vec::new(),
+            dry: Vec::new(),
+        }
+    }
+
+    fn block(&mut self, charm: &mut Probe, frames: usize, cpu: f32) {
+        let dry: Vec<f32> = (self.at..self.at + frames)
+            .map(|n| 0.3 * (n as f32 * core::f32::consts::TAU * 100.0 / RATE as f32).sin())
+            .collect();
+        self.at += frames;
+        let (mut l, mut r) = (vec![9.0; frames], vec![9.0; frames]);
+        let frame = CharmLookaheadFrame {
+            sample_rate_hz: RATE,
+            position_tick: 0,
+            milli_bpm: 120_000,
+            vocal_occupied: false,
+        };
+        self.host
+            .process_block(charm, &frame, &dry, &dry, &mut l, &mut r, cpu, false);
+        assert!(
+            l.iter().chain(&r).all(|s| s.is_finite()),
+            "non-finite at frame {}",
+            self.at
+        );
+        self.out.extend(l);
+        self.dry.extend(dry);
+    }
+
+    fn blocks(&mut self, charm: &mut Probe, count: usize, cpu: f32) {
+        for _ in 0..count {
+            self.block(charm, BLOCK, cpu);
+        }
+    }
+
+    /// Song at 100 Hz moves under 0.004 a sample; a 50 ms fade adds under 0.001.
+    fn assert_no_step(&self) {
+        for (n, w) in self.out.windows(2).enumerate() {
+            assert!(
+                (w[1] - w[0]).abs() < 0.008,
+                "step of {} at frame {}",
+                w[1] - w[0],
+                n + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn a_charm_that_turns_non_finite_leaves_no_trace_in_the_output() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    charm.nan = true;
+    let runs = charm.runs;
+    rig.blocks(&mut charm, 40, 10.0);
+    assert_eq!(charm.runs, runs + 1, "the fault really ran, once");
+    assert_eq!(rig.host.status().quality_tier, CharmQualityTier::BypassDsp);
+    rig.assert_no_step();
+    let tail = rig.out.len() - BLOCK;
+    assert_eq!(rig.out[tail..], rig.dry[tail..]);
+}
+
+#[test]
+fn an_overrun_fades_to_the_song_and_replays_nothing() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.blocks(&mut charm, 40, 1000.0);
+    rig.assert_no_step();
+    let tail = rig.out.len() - BLOCK;
+    assert_eq!(rig.out[tail..], rig.dry[tail..]);
+}
+
+#[test]
+fn switching_off_and_on_again_makes_no_step() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.host.set_enabled(false);
+    rig.blocks(&mut charm, 40, 10.0);
+    let runs = charm.runs;
+    rig.blocks(&mut charm, 4, 10.0);
+    assert_eq!(charm.runs, runs, "a charm that is faded out costs nothing");
+    rig.host.set_enabled(true);
+    rig.blocks(&mut charm, 40, 10.0);
+    rig.assert_no_step();
+}
+
+#[test]
+fn shed_overlays_fade_instead_of_being_cut() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(1.0, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.blocks(&mut charm, 60, 66.0);
+    assert_eq!(
+        rig.host.status().quality_tier,
+        CharmQualityTier::ShedOverlays
+    );
+    assert_eq!(charm.tier, CharmQualityTier::ShedOverlays);
+    rig.assert_no_step();
+}
+
+#[test]
+fn a_transparent_charm_is_not_louder_while_it_fades() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(1.0, 0.0));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.host.set_enabled(false);
+    rig.blocks(&mut charm, 40, 10.0);
+    let worst = rig
+        .out
+        .iter()
+        .zip(&rig.dry)
+        .map(|(o, d)| (o - d).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 1e-5, "off by {worst}");
+}
+
+#[test]
+fn a_block_longer_than_promised_still_carries_the_song() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.block(&mut charm, 4096, 10.0);
+    rig.blocks(&mut charm, 40, 10.0);
+    rig.assert_no_step();
+}
+
+#[test]
+fn a_hot_device_reduces_the_charm_until_it_has_cooled_down() {
+    let (mut host, mut charm) = (CharmHost::new(RATE, BLOCK), Probe::new(1.0, 0.0));
+    let frame = CharmLookaheadFrame {
+        sample_rate_hz: RATE,
+        position_tick: 0,
+        milli_bpm: 120_000,
+        vocal_occupied: false,
+    };
+    let (dry, mut l, mut r) = (vec![0.1; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut seconds = |host: &mut CharmHost, count: usize, hot: bool| {
+        for _ in 0..count * RATE as usize / BLOCK {
+            host.process_block(&mut charm, &frame, &dry, &dry, &mut l, &mut r, 5.0, hot);
+        }
+        (host.status().quality_tier, host.status().shed_reason)
+    };
+    let reduced = (CharmQualityTier::Reduced, Some(CharmShedReason::Thermal));
+    assert_eq!(seconds(&mut host, 1, true), reduced);
+    assert_eq!(
+        seconds(&mut host, 15, true),
+        reduced,
+        "still hot after the cooldown"
+    );
+    assert_eq!(seconds(&mut host, 1, false), (CharmQualityTier::Full, None));
+}

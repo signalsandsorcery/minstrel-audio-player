@@ -31,6 +31,8 @@ pub enum CharmShedReason {
     NonFiniteOutput,
     /// OS thermal pressure requested lower CPU usage.
     Thermal,
+    /// The device asked for more frames than the host was built for.
+    OversizedBlock,
 }
 
 /// Rational lookahead musical frame passed to charms on each block.
@@ -78,10 +80,20 @@ pub trait HostedCharm {
 }
 
 /// Supervises a hosted charm around an immutable dry rail with a 50 ms
-/// equal-power toggle ramp, 4-stage load-shedding, 10 s anti-flutter cooldown,
+/// toggle ramp, 4-stage load-shedding, 10 s anti-flutter cooldown,
 /// and `-0.3 dBTP` ceiling guard.
+///
+/// The ramp is linear: a charm's output is mostly the song itself, and an
+/// equal-power fade between two copies of one signal is 3 dB too loud halfway.
+///
+/// A charm that is switched off or loses its overlays keeps running until its
+/// ramp ends. One that must stop at once (overrun, non-finite output) has no
+/// more output to fade, so the distance it left between output and song is
+/// faded instead.
+///
+/// The host cannot interrupt a charm: a call that stalls makes its own callback
+/// late. The host only sees to it that the next callbacks are on time.
 pub struct CharmHost {
-    sample_rate_hz: u32,
     ramp_samples: usize,
     cooldown_samples: usize,
     wet_mix: f32,
@@ -92,6 +104,14 @@ pub struct CharmHost {
     ewma_cpu_pct: f32,
     cooldown_remaining: usize,
     protected_blocks: u64,
+    /// The charm has not been told yet that its overlays are shed: they still fade.
+    shed_pending: bool,
+    /// Last output and last dry sample of each side.
+    last_out: [f32; 2],
+    last_dry: [f32; 2],
+    /// Distance between output and song when a charm was stopped, and how long it still fades.
+    residual: [f32; 2],
+    residual_remaining: usize,
     /// Pre-allocated scratch buffers so the audio callback never allocates.
     wet_left: Vec<f32>,
     wet_right: Vec<f32>,
@@ -107,7 +127,6 @@ impl CharmHost {
         let ramp_samples = ((sample_rate_hz as u64 * 50) / 1000).max(1) as usize;
         let cooldown_samples = (sample_rate_hz as u64 * 10) as usize;
         Self {
-            sample_rate_hz,
             ramp_samples,
             cooldown_samples,
             wet_mix: 1.0,
@@ -118,6 +137,11 @@ impl CharmHost {
             ewma_cpu_pct: 0.0,
             cooldown_remaining: 0,
             protected_blocks: 0,
+            shed_pending: false,
+            last_out: [0.0; 2],
+            last_dry: [0.0; 2],
+            residual: [0.0; 2],
+            residual_remaining: 0,
             wet_left: vec![0.0; max_block_frames],
             wet_right: vec![0.0; max_block_frames],
             overlay_left: vec![0.0; max_block_frames],
@@ -162,8 +186,10 @@ impl CharmHost {
             .len()
             .min(dry_right.len())
             .min(out_left.len())
-            .min(out_right.len())
-            .min(self.wet_left.len());
+            .min(out_right.len());
+        if frames == 0 {
+            return;
+        }
 
         // Smooth EWMA CPU estimate.
         let clamped_cpu = if measured_cpu_pct.is_finite() {
@@ -173,8 +199,17 @@ impl CharmHost {
         };
         self.ewma_cpu_pct = 0.85 * self.ewma_cpu_pct + 0.15 * clamped_cpu;
 
-        let desired_tier = self.update_tier(charm, clamped_cpu, thermal_serious, frames);
-        let run_charm = self.enabled && desired_tier != CharmQualityTier::BypassDsp;
+        let mut desired_tier = self.update_tier(charm, clamped_cpu, thermal_serious, frames);
+        if frames > self.wet_left.len() {
+            self.force_tier(
+                charm,
+                CharmQualityTier::BypassDsp,
+                CharmShedReason::OversizedBlock,
+            );
+            desired_tier = self.tier;
+        }
+        let audible = self.wet_mix > 0.0 || self.overlay_mix > 0.0;
+        let run_charm = desired_tier != CharmQualityTier::BypassDsp && (self.enabled || audible);
 
         let mut non_finite_fault = false;
         if run_charm {
@@ -211,125 +246,88 @@ impl CharmHost {
             }
         }
 
-        let target_wet = if self.enabled && self.tier != CharmQualityTier::BypassDsp {
+        let charm_heard = run_charm && !non_finite_fault;
+        if !charm_heard && audible {
+            for side in 0..2 {
+                self.residual[side] = self.last_out[side] - self.last_dry[side];
+            }
+            self.residual_remaining = self.ramp_samples;
+            self.wet_mix = 0.0;
+            self.overlay_mix = 0.0;
+        }
+
+        let target_wet = if self.enabled && charm_heard {
             1.0
         } else {
             0.0
         };
-        let target_overlay =
-            if self.enabled && self.tier <= CharmQualityTier::Reduced && !non_finite_fault {
-                1.0
-            } else {
-                0.0
-            };
+        let target_overlay = if self.tier <= CharmQualityTier::Reduced {
+            target_wet
+        } else {
+            0.0
+        };
 
         if self.tier >= CharmQualityTier::ShedOverlays {
             self.protected_blocks = self.protected_blocks.saturating_add(1);
         }
 
-        if !run_charm && self.wet_mix == 0.0 && self.overlay_mix == 0.0 {
+        let (dry_left, dry_right) = (&dry_left[..frames], &dry_right[..frames]);
+        let (out_left, out_right) = (&mut out_left[..frames], &mut out_right[..frames]);
+        if !charm_heard && self.residual_remaining == 0 {
             for i in 0..frames {
-                let d_l = if dry_left[i].is_finite() {
-                    dry_left[i]
-                } else {
-                    0.0
-                };
-                let d_r = if dry_right[i].is_finite() {
-                    dry_right[i]
-                } else {
-                    0.0
-                };
-                out_left[i] = d_l.clamp(-CEILING_LINEAR, CEILING_LINEAR);
-                out_right[i] = d_r.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                out_left[i] = finite(dry_left[i]).clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                out_right[i] = finite(dry_right[i]).clamp(-CEILING_LINEAR, CEILING_LINEAR);
             }
-            let _ = self.sample_rate_hz;
-            return;
-        }
-
-        let half_pi = core::f32::consts::FRAC_PI_2;
-        if self.wet_mix == target_wet && self.overlay_mix == target_overlay {
-            let dry_g = (half_pi * (1.0 - self.wet_mix)).sin();
-            let wet_g = (half_pi * self.wet_mix).sin();
-            let ov_g = (half_pi * self.overlay_mix).sin();
+        } else if charm_heard
+            && self.residual_remaining == 0
+            && self.wet_mix == target_wet
+            && self.overlay_mix == target_overlay
+        {
+            let (wet_g, ov_g) = (self.wet_mix, self.overlay_mix);
+            let dry_g = 1.0 - wet_g;
             for i in 0..frames {
-                let d_l = if dry_left[i].is_finite() {
-                    dry_left[i]
-                } else {
-                    0.0
-                };
-                let d_r = if dry_right[i].is_finite() {
-                    dry_right[i]
-                } else {
-                    0.0
-                };
-                let (w_l, w_r, o_l, o_r) = if non_finite_fault {
-                    (d_l, d_r, 0.0, 0.0)
-                } else {
-                    (
-                        self.wet_left[i],
-                        self.wet_right[i],
-                        self.overlay_left[i],
-                        self.overlay_right[i],
-                    )
-                };
-                let mixed_l = (d_l * dry_g + w_l * wet_g) + o_l * ov_g;
-                let mixed_r = (d_r * dry_g + w_r * wet_g) + o_r * ov_g;
-                out_left[i] = mixed_l.clamp(-CEILING_LINEAR, CEILING_LINEAR);
-                out_right[i] = mixed_r.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                let left = finite(dry_left[i]) * dry_g
+                    + self.wet_left[i] * wet_g
+                    + self.overlay_left[i] * ov_g;
+                let right = finite(dry_right[i]) * dry_g
+                    + self.wet_right[i] * wet_g
+                    + self.overlay_right[i] * ov_g;
+                out_left[i] = left.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                out_right[i] = right.clamp(-CEILING_LINEAR, CEILING_LINEAR);
             }
-            let _ = self.sample_rate_hz;
-            return;
+        } else {
+            let step = 1.0 / (self.ramp_samples as f32);
+            for i in 0..frames {
+                self.wet_mix = approach(self.wet_mix, target_wet, step);
+                self.overlay_mix = approach(self.overlay_mix, target_overlay, step);
+                self.residual_remaining = self.residual_remaining.saturating_sub(1);
+                let left_over = self.residual_remaining as f32 * step;
+
+                let (d_l, d_r) = (finite(dry_left[i]), finite(dry_right[i]));
+                let (mut left, mut right) = (d_l, d_r);
+                if charm_heard {
+                    let dry_g = 1.0 - self.wet_mix;
+                    left = d_l * dry_g
+                        + self.wet_left[i] * self.wet_mix
+                        + self.overlay_left[i] * self.overlay_mix;
+                    right = d_r * dry_g
+                        + self.wet_right[i] * self.wet_mix
+                        + self.overlay_right[i] * self.overlay_mix;
+                }
+                left += self.residual[0] * left_over;
+                right += self.residual[1] * left_over;
+                out_left[i] = left.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+                out_right[i] = right.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+            }
         }
 
-        let step = 1.0 / (self.ramp_samples as f32);
-        for i in 0..frames {
-            self.wet_mix = approach(self.wet_mix, target_wet, step);
-            self.overlay_mix = approach(self.overlay_mix, target_overlay, step);
-
-            let dry_g = (half_pi * (1.0 - self.wet_mix)).sin();
-            let wet_g = (half_pi * self.wet_mix).sin();
-            let ov_g = (half_pi * self.overlay_mix).sin();
-
-            let d_l = if dry_left[i].is_finite() {
-                dry_left[i]
-            } else {
-                0.0
-            };
-            let d_r = if dry_right[i].is_finite() {
-                dry_right[i]
-            } else {
-                0.0
-            };
-
-            let w_l = if non_finite_fault {
-                d_l
-            } else {
-                self.wet_left[i]
-            };
-            let w_r = if non_finite_fault {
-                d_r
-            } else {
-                self.wet_right[i]
-            };
-            let o_l = if non_finite_fault {
-                0.0
-            } else {
-                self.overlay_left[i]
-            };
-            let o_r = if non_finite_fault {
-                0.0
-            } else {
-                self.overlay_right[i]
-            };
-
-            let mixed_l = (d_l * dry_g + w_l * wet_g) + o_l * ov_g;
-            let mixed_r = (d_r * dry_g + w_r * wet_g) + o_r * ov_g;
-
-            out_left[i] = mixed_l.clamp(-CEILING_LINEAR, CEILING_LINEAR);
-            out_right[i] = mixed_r.clamp(-CEILING_LINEAR, CEILING_LINEAR);
+        let last = frames - 1;
+        self.last_out = [out_left[last], out_right[last]];
+        self.last_dry = [finite(dry_left[last]), finite(dry_right[last])];
+        if self.shed_pending && self.overlay_mix == 0.0 {
+            self.shed_pending = false;
+            charm.set_quality(CharmQualityTier::ShedOverlays);
         }
-
-        let _ = self.sample_rate_hz;
     }
 
     fn force_tier<C: HostedCharm>(
@@ -341,7 +339,10 @@ impl CharmHost {
         self.tier = next;
         self.shed_reason = Some(reason);
         self.cooldown_remaining = self.cooldown_samples;
-        charm.set_quality(next);
+        self.shed_pending = next == CharmQualityTier::ShedOverlays && self.overlay_mix > 0.0;
+        if !self.shed_pending {
+            charm.set_quality(next);
+        }
     }
 
     fn update_tier<C: HostedCharm>(
@@ -401,6 +402,11 @@ impl CharmHost {
 
         self.tier
     }
+}
+
+#[inline]
+fn finite(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
 }
 
 #[inline]
@@ -679,7 +685,8 @@ mod tests {
         let mut out_r = vec![0.0_f32; 128];
 
         for block in 0..10_500 {
-            charm.inject_nan = block % 500 == 17;
+            // Once while the charm still runs, and later while it is stopped.
+            charm.inject_nan = block % 500 == 5;
             let cpu = if block >= 10 { 1000.0 } else { 15.0 };
             host.process_block(
                 &mut charm,
