@@ -106,13 +106,17 @@ pub trait HostedCharm {
 /// faded instead.
 ///
 /// The host cannot interrupt a charm: a call that stalls makes its own callback
-/// late. The host only sees to it that the next callbacks are on time. So a charm
-/// that missed a deadline, made a non-finite sample or met a block longer than
-/// promised is not tried again until [`CharmHost::set_enabled`] switches it off
-/// and on. One that was shed early, for load or heat, comes back by itself.
+/// late. The host only sees to it that the next callbacks are on time.
+///
+/// A charm that was shed early, for load or heat, comes back by itself after the
+/// cooldown. So does one that missed a deadline: a busy phone can take the
+/// processor away once without the charm being at fault. A third miss without a
+/// clean minute after the one before, a non-finite sample, or a block longer than
+/// promised stops the charm until [`CharmHost::set_enabled`] switches it off and on.
 pub struct CharmHost {
     ramp_samples: usize,
     cooldown_samples: usize,
+    misses_samples: usize,
     wet_mix: f32,
     overlay_mix: f32,
     enabled: bool,
@@ -122,6 +126,9 @@ pub struct CharmHost {
     cooldown_remaining: usize,
     protected_blocks: u64,
     latched: bool,
+    /// Missed deadlines that count, and the frames left until they are forgotten.
+    misses: u8,
+    misses_remaining: usize,
     /// The charm has not been told yet that its overlays are shed: they still fade.
     shed_pending: bool,
     /// Last output and last dry sample of each side.
@@ -137,6 +144,10 @@ pub struct CharmHost {
     overlay_right: Vec<f32>,
 }
 
+/// The missed deadline that stops a charm for good, and the clean time after which earlier ones are forgotten.
+const MISSES_TO_STOP: u8 = 3;
+const MISSES_FORGOTTEN_SECONDS: usize = 60;
+
 const CEILING_LINEAR: f32 = 0.966_050_86; // -0.3 dBTP
 
 impl CharmHost {
@@ -147,6 +158,7 @@ impl CharmHost {
         Self {
             ramp_samples,
             cooldown_samples,
+            misses_samples: sample_rate_hz as usize * MISSES_FORGOTTEN_SECONDS,
             wet_mix: 1.0,
             overlay_mix: 1.0,
             enabled: true,
@@ -156,6 +168,8 @@ impl CharmHost {
             cooldown_remaining: 0,
             protected_blocks: 0,
             latched: false,
+            misses: 0,
+            misses_remaining: 0,
             shed_pending: false,
             last_out: [0.0; 2],
             last_dry: [0.0; 2],
@@ -174,6 +188,7 @@ impl CharmHost {
     pub fn set_enabled(&mut self, enabled: bool) {
         if enabled && !self.enabled && self.latched {
             self.latched = false;
+            self.misses = 0;
             self.cooldown_remaining = 0;
             self.ewma_cpu_pct = 0.0;
         }
@@ -381,13 +396,28 @@ impl CharmHost {
             self.cooldown_remaining = self.cooldown_remaining.saturating_sub(frames);
         }
 
+        self.misses_remaining = self.misses_remaining.saturating_sub(frames);
+        if self.misses_remaining == 0 {
+            self.misses = 0;
+        }
+
         if self.latched {
             return self.tier;
         }
 
-        // Immediate emergency bypass on severe single-block overrun.
-        if block_cpu_pct > 100.0 {
-            self.latch(charm, CharmShedReason::MissedLookahead);
+        // Immediate emergency bypass on severe single-block overrun. A charm that is already bypassed did not cause it.
+        if block_cpu_pct > 100.0 && self.tier != CharmQualityTier::BypassDsp {
+            self.misses += 1;
+            self.misses_remaining = self.misses_samples;
+            if self.misses >= MISSES_TO_STOP {
+                self.latch(charm, CharmShedReason::MissedLookahead);
+            } else {
+                self.force_tier(
+                    charm,
+                    CharmQualityTier::BypassDsp,
+                    CharmShedReason::MissedLookahead,
+                );
+            }
             return self.tier;
         }
 

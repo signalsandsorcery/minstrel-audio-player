@@ -236,8 +236,10 @@ fn a_hot_device_reduces_the_charm_until_it_has_cooled_down() {
     );
 }
 
+/// Blocks in a second.
+const SECOND: usize = RATE as usize / BLOCK;
 /// Twelve seconds of low load: longer than the cooldown.
-const COOLED_DOWN: usize = 12 * RATE as usize / BLOCK;
+const COOLED_DOWN: usize = 12 * SECOND;
 
 fn stays_off_until_switched_on(rig: &mut Rig, charm: &mut Probe, reason: CharmShedReason) {
     let runs = charm.runs;
@@ -259,11 +261,70 @@ fn stays_off_until_switched_on(rig: &mut Rig, charm: &mut Probe, reason: CharmSh
 }
 
 #[test]
-fn a_missed_deadline_keeps_a_charm_off() {
+fn a_missed_deadline_stops_a_charm_at_once_and_it_comes_back_after_the_cooldown() {
     let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
     rig.blocks(&mut charm, 20, 10.0);
-    rig.blocks(&mut charm, 1, 101.0);
+    miss(&mut rig, &mut charm, false);
+    let runs = charm.runs;
+    rig.blocks(&mut charm, 9 * SECOND, 5.0);
+    assert_eq!(charm.runs, runs, "tried again before the cooldown was over");
+    rig.blocks(&mut charm, 2 * SECOND, 5.0);
+    let status = rig.host.status();
+    assert_eq!(
+        (status.quality_tier, status.shed_reason),
+        (CharmQualityTier::Full, None)
+    );
+    assert!(charm.runs > runs);
+    rig.assert_no_step();
+}
+
+#[test]
+fn a_third_missed_deadline_keeps_a_charm_off() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    for _ in 0..2 {
+        miss(&mut rig, &mut charm, false);
+        rig.blocks(&mut charm, COOLED_DOWN, 5.0);
+    }
+    miss(&mut rig, &mut charm, true);
     stays_off_until_switched_on(&mut rig, &mut charm, CharmShedReason::MissedLookahead);
+    // Switched on again, it starts with a clean sheet.
+    miss(&mut rig, &mut charm, false);
+}
+
+#[test]
+fn a_miss_now_and_then_never_adds_up() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    for _ in 0..5 {
+        rig.blocks(&mut charm, 61 * SECOND, 5.0);
+        miss(&mut rig, &mut charm, false);
+    }
+}
+
+#[test]
+fn a_late_callback_while_the_charm_is_stopped_is_not_its_fault() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    rig.blocks(&mut charm, 5, 101.0);
+    assert!(!rig.host.status().latched);
+    rig.blocks(&mut charm, COOLED_DOWN, 5.0);
+    assert_eq!(rig.host.status().quality_tier, CharmQualityTier::Full);
+}
+
+/// One late block: the charm stops at once, for good or not.
+fn miss(rig: &mut Rig, charm: &mut Probe, for_good: bool) {
+    let runs = charm.runs;
+    rig.blocks(charm, 1, 101.0);
+    let status = rig.host.status();
+    assert_eq!(
+        (status.quality_tier, status.shed_reason, status.latched),
+        (
+            CharmQualityTier::BypassDsp,
+            Some(CharmShedReason::MissedLookahead),
+            for_good
+        )
+    );
+    assert_eq!(charm.runs, runs, "it ran in the block after the late one");
 }
 
 #[test]
