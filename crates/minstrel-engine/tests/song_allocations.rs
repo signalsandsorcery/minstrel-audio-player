@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use aethergate::Offline;
 use minstrel_engine::MinstrelControls;
-use minstrel_engine::song::{Ending, RATE, open_song};
+use minstrel_engine::song::{Ending, PHONE, RATE, open_arriving_song, open_song};
 use runecraft_rt::alloc_guard::{GuardedAlloc, allocation_count};
 
 #[global_allocator]
@@ -76,4 +76,26 @@ fn the_callback_of_a_song_allocates_nothing() {
             "expected audible resampled song at {host_rate} Hz"
         );
     }
+
+    // A song that is still arriving: waiting, playing and being asked. Only the loader, which has its own thread, allocates.
+    let bytes: &[u8] = include_bytes!("two-scenes.sasplay");
+    let (song, mut loader) = open_arriving_song(bytes, &PHONE).unwrap();
+    let controls = Arc::new(MinstrelControls::default());
+    let process = song.start(Ending::StartOver, Arc::clone(&controls));
+    let mut offline = Offline::new(RATE, 2, 128, Box::new(process));
+    offline.render(&mut block);
+    let mut allocated = 0;
+    for number in 0..20_000 {
+        if number % 40 == 0 {
+            loader.step().unwrap();
+        }
+        if number % 1000 == 500 {
+            controls.request_theme(song.theme(number / 1000 % 2).unwrap());
+        }
+        let before = allocation_count();
+        offline.render(&mut block);
+        allocated += allocation_count() - before;
+    }
+    assert!(song.waited() > 0 && song.waited() < 20_000 * 128);
+    assert_eq!(allocated, 0);
 }

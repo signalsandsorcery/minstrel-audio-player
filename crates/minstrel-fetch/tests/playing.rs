@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aethergate::Offline;
 use minstrel_engine::MinstrelControls;
-use minstrel_engine::song::{Ending, open_arriving_song_with, open_song_with};
+use minstrel_engine::song::{Ending, open_arriving_song, open_arriving_song_with, open_song_with};
 use minstrel_fetch::{Arriving, LEAST, Quality, RETRIES, Ranges, Trouble, quality};
 use runepact_reader::{Limits, ReadAt, open_streaming_lazy_with};
 use runepact_writer::{Scene, Song, Stay, quiet_ends, write};
@@ -360,4 +361,35 @@ fn the_smaller_file_is_for_a_link_that_the_full_one_does_not_fit() {
     assert_eq!(choose(Some(149_000), None), Quality::Full);
     assert_eq!(choose(Some(149_000), Some(6_000_000)), Quality::Full);
     assert_eq!(choose(None, Some(900_000)), Quality::Full);
+}
+
+#[test]
+fn a_scene_that_is_asked_for_arrives_before_the_one_it_skips() {
+    let bytes = song();
+    let (song, mut loader) = open_arriving_song(&bytes[..], &limits()).unwrap();
+    let controls = Arc::<MinstrelControls>::default();
+    let process = song.start(Ending::Stop, Arc::clone(&controls));
+    let mut offline = Offline::new(RATE as u32, 2, 128, Box::new(process));
+    let place = |scene| song.theme(song.places().iter().position(|s| *s == scene).unwrap());
+    controls.request_theme(place(2).unwrap());
+    let mut call = [0.0; 256];
+    let mut calls = 0;
+    // Until the end of the scene that was asked for. The line is a fifth faster than playback: enough for the first and the
+    // third scene, and not for the second between them.
+    loader.step().unwrap();
+    while controls.current_theme() != place(2) {
+        if calls % 26 == 0 {
+            loader.step().unwrap();
+        }
+        offline.render(&mut call);
+        calls += 1;
+    }
+    for calls in calls..calls + 4_000 {
+        if calls % 26 == 0 {
+            loader.step().unwrap();
+        }
+        offline.render(&mut call);
+    }
+    assert_eq!(song.waited(), 0);
+    assert!(song.loaded().0 < song.loaded().1, "all of it was here");
 }

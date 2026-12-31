@@ -12,6 +12,7 @@ publish.workspace = true
 runepact-reader.workspace = true
 
 [dev-dependencies]
+aethergate = { workspace = true }
 minstrel-engine = { path = "../minstrel-engine" }
 runepact-writer.workspace = true
 

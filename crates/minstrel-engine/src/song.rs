@@ -3,8 +3,8 @@
 //! sounds at every frame. This module copies samples.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub use runepact_reader::{CallbackReadAt, Limits, RATE, ReadAt, ReadAtError, Refusal};
 use runepact_reader::{Clip, Code, Edge, Song, StreamingSong};
@@ -477,6 +477,285 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
     }
 }
 
+/// Frames of one block of an [`ArrivingSong`].
+const BLOCK: usize = 4096;
+const NONE: u64 = u64::MAX;
+
+/// 16-bit stereo frames, side by side.
+type Block = Box<[[i16; 2]]>;
+
+/// One piece of audio of a song that is still arriving. A block is there once it is set, and never changes again: the
+/// audio thread sees it with one atomic load.
+#[derive(Debug)]
+struct Sound {
+    frames: usize,
+    blocks: Box<[OnceLock<Block>]>,
+}
+
+/// What the loader and the audio thread share. The audio thread loads and stores atomics and nothing else.
+#[derive(Debug)]
+struct Arrival {
+    sounds: Box<[Sound]>,
+    /// The sound of each scene, and of each join by its [`BridgeId`].
+    scenes: Box<[usize]>,
+    joins: Box<[usize]>,
+    /// The sound that plays and its block, or [`NONE`]. The loader reads this and the next two one by one: a mixture of two
+    /// moments makes it load a block in another order, and nothing worse.
+    now: AtomicU64,
+    /// The scene that plays, or that the join leads to, and the scene after it.
+    scene: AtomicU64,
+    after: AtomicU64,
+    waits: AtomicBool,
+    /// Frames of silence played because the sound was not there.
+    waited: AtomicU64,
+    loaded: AtomicU64,
+}
+
+impl Arrival {
+    /// The frames from `at` that are there side by side, at most to the end of its block.
+    fn ready(&self, sound: usize, at: usize) -> Option<&[[i16; 2]]> {
+        let block = self.sounds[sound].blocks.get(at / BLOCK)?.get()?;
+        block.get(at % BLOCK..)
+    }
+}
+
+/// A song that plays while it arrives. Its [`Loader`] reads the sound on a thread of its own and [`ArrivingSong::start`] gives a
+/// process for the audio thread, which never waits: where the sound is not there yet it plays silence, the song stands
+/// still, and it goes on at the very next frame. All of the decoded song is kept, as an opened [`PlayableSong`] is.
+#[derive(Debug)]
+pub struct ArrivingSong {
+    arrival: Arc<Arrival>,
+    names: Vec<(String, String)>,
+    order: Vec<usize>,
+    stay_place: Option<usize>,
+    places: Vec<usize>,
+    stop: PlaceGraph,
+    start_over: PlaceGraph,
+}
+
+/// Reads an [`ArrivingSong`]'s sound, in the order in which it plays, and first what playback waits for or will need for the
+/// scene that was asked for.
+#[derive(Debug)]
+pub struct Loader<R> {
+    reader: StreamingSong<R>,
+    arrival: Arc<Arrival>,
+    /// The join of each pair of edges.
+    edges: Arc<[(Edge, Edge)]>,
+    /// Every sound, in the order in which the arrangement comes to it; then the others.
+    plan: Vec<usize>,
+    scratch: Vec<f32>,
+}
+
+/// Opens a song that is still arriving. This reads its directory and manifest from `source`, and no sound yet.
+pub fn open_arriving_song<R: ReadAt>(
+    source: R,
+    limits: &Limits,
+) -> Result<(ArrivingSong, Loader<R>), Refusal> {
+    // The blocks are kept here, so the reader needs no cache beyond the block in hand.
+    let song = open_streaming_impl(source, 64 * 1024, limits, true)?;
+    let mut reader = song.reader;
+    let empty = |frames: usize| Sound {
+        frames,
+        blocks: (0..frames.div_ceil(BLOCK))
+            .map(|_| OnceLock::new())
+            .collect(),
+    };
+    let entries = reader.entries().iter();
+    let mut sounds: Vec<Sound> = entries.map(|e| empty(e.frames as usize)).collect();
+    let mut joins = Vec::new();
+    for &(from, to) in song.join_edges.iter() {
+        let join = reader
+            .join(from, to)
+            .map(|j| (j.entry_index, j.frames as usize));
+        let (entry, frames) = join.unwrap_or((None, 0));
+        joins.push(entry.unwrap_or(sounds.len()));
+        if entry.is_none() {
+            // The seam of a song of one scene: the reader made it when it opened.
+            let mut seam = vec![0.0; frames * 2];
+            reader.read_join_frames(from, to, 0, &mut seam)?;
+            let sound = empty(frames);
+            for (block, samples) in sound.blocks.iter().zip(seam.chunks(BLOCK * 2)) {
+                let _ = block.set(whole(samples));
+            }
+            sounds.push(sound);
+        }
+    }
+    let scenes = reader.scenes().iter();
+    let arrival = Arc::new(Arrival {
+        scenes: scenes.clone().map(|s| s.entry_index).collect(),
+        joins: joins.into(),
+        sounds: sounds.into(),
+        now: AtomicU64::new(NONE),
+        scene: AtomicU64::new(NONE),
+        after: AtomicU64::new(NONE),
+        waits: AtomicBool::new(false),
+        waited: AtomicU64::new(0),
+        loaded: AtomicU64::new(0),
+    });
+    let mut plan = Vec::new();
+    let mut before = None;
+    for &scene in reader.order() {
+        let join = (song.join_edges.iter()).position(|e| *e == (before, Some(scene)));
+        plan.extend(join.map(|j| arrival.joins[j]));
+        plan.push(arrival.scenes[scene]);
+        before = Some(scene);
+    }
+    plan.extend(0..arrival.sounds.len());
+    let arriving = ArrivingSong {
+        arrival: Arc::clone(&arrival),
+        names: scenes.map(|s| (s.id.clone(), s.name.clone())).collect(),
+        order: reader.order().to_vec(),
+        stay_place: reader.stay().map(|stay| stay.place),
+        places: song.places,
+        stop: song.stop,
+        start_over: song.start_over,
+    };
+    let loader = Loader {
+        reader,
+        arrival,
+        edges: song.join_edges,
+        plan,
+        scratch: vec![0.0; BLOCK * 2],
+    };
+    Ok((arriving, loader))
+}
+
+/// The reader's samples are whole numbers of 16 bits over 32,768.
+fn whole(samples: &[f32]) -> Block {
+    let frames = samples.as_chunks::<2>().0.iter();
+    frames.map(|f| f.map(|s| (s * 32_768.0) as i16)).collect()
+}
+
+impl ArrivingSong {
+    /// Id and name of each scene, sorted by id as in [`Song::scenes`].
+    pub fn scenes(&self) -> &[(String, String)] {
+        &self.names
+    }
+
+    /// The scenes in the order of the arrangement.
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// The place in [`Self::order`] whose passage a listener may repeat.
+    pub fn stay_place(&self) -> Option<usize> {
+        self.stay_place
+    }
+
+    /// As [`PlayableSong::places`].
+    pub fn places(&self) -> &[usize] {
+        &self.places
+    }
+
+    /// As [`PlayableSong::theme`].
+    pub fn theme(&self, place: usize) -> Option<ThemeId> {
+        (place < self.places.len()).then(|| theme(place))
+    }
+
+    /// Frames of sound that are here, and all there are.
+    pub fn loaded(&self) -> (u64, u64) {
+        let all = self.arrival.sounds.iter().map(|s| s.frames as u64).sum();
+        (self.arrival.loaded.load(Ordering::Relaxed), all)
+    }
+
+    /// Whether playback waits for sound now.
+    pub fn waits(&self) -> bool {
+        self.arrival.waits.load(Ordering::Relaxed)
+    }
+
+    /// The frames of silence that waiting has cost so far. The song did not go on in them.
+    pub fn waited(&self) -> u64 {
+        self.arrival.waited.load(Ordering::Relaxed)
+    }
+
+    /// As [`PlayableSong::start`].
+    pub fn start(&self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
+        let graph = match ending {
+            Ending::Stop => &self.stop,
+            Ending::StartOver => &self.start_over,
+        };
+        let mut director = JoinDirector::new(graph.clone());
+        director.set_stay_limit(1);
+        self.arrival.now.store(NONE, Ordering::Relaxed);
+        self.arrival.scene.store(NONE, Ordering::Relaxed);
+        self.arrival.after.store(NONE, Ordering::Relaxed);
+        self.arrival.waits.store(false, Ordering::Relaxed);
+        let player = SongPlayer {
+            backing: SongBacking::Arriving(Arc::clone(&self.arrival)),
+            scenes: self.places.clone(),
+            director,
+            actions: Vec::with_capacity(8),
+            sounds: None,
+            frame: 0,
+        };
+        MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
+    }
+}
+
+impl<R: ReadAt> Loader<R> {
+    /// Loads one block, and waits for the source as long as that takes. `false`: the whole song is here. After an error the same
+    /// block is tried again by the next call.
+    pub fn step(&mut self) -> Result<bool, Refusal> {
+        let Some((sound, block)) = self.choose() else {
+            return Ok(false);
+        };
+        let all = &self.arrival.sounds[sound];
+        let frames = (all.frames - block * BLOCK).min(BLOCK);
+        let out = &mut self.scratch[..frames * 2];
+        let from = (block * BLOCK) as u64;
+        let read = self.reader.read_audio_frames(sound, from, out)?;
+        if read != frames {
+            return Err(Refusal {
+                code: Some(Code::ArchiveMalformed),
+                message: "a sound is shorter than the song says".into(),
+            });
+        }
+        let _ = all.blocks[block].set(whole(out));
+        self.arrival
+            .loaded
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// The source, to ask how it goes.
+    pub fn source(&self) -> &R {
+        self.reader.source()
+    }
+
+    /// The first block that is not here, in the order of playing: what sounds; the scene its join leads to;
+    /// the join after that and its scene; and from there on the arrangement.
+    fn choose(&self) -> Option<(usize, usize)> {
+        let all = &self.arrival;
+        let missing = |sound: usize, from: usize| {
+            let blocks = all.sounds[sound].blocks.iter().enumerate();
+            (blocks.skip(from).find(|(_, b)| b.get().is_none())).map(|(b, _)| (sound, b))
+        };
+        let whole = |sound: usize| missing(sound, 0);
+        let read = |of: &AtomicU64| Some(of.load(Ordering::Relaxed)).filter(|v| *v != NONE);
+        let (scene, after) = (read(&all.scene), read(&all.after));
+        let (scene, after) = (scene.map(|s| s as usize), after.map(|s| s as usize));
+
+        if let Some(now) = read(&all.now) {
+            let (sound, block) = ((now >> 32) as usize, now as u32 as usize);
+            let found = missing(sound, block);
+            let joined = scene.map(|s| all.scenes[s]).filter(|s| *s != sound);
+            if let Some(found) = found.or_else(|| joined.and_then(whole)) {
+                return Some(found);
+            }
+        }
+        if after.is_some() {
+            let join = self.edges.iter().position(|e| *e == (scene, after));
+            if let Some(found) = join.and_then(|j| whole(all.joins[j])) {
+                return Some(found);
+            }
+        }
+        let from = after.or(scene).map(|s| all.scenes[s]);
+        let from = self.plan.iter().position(|s| Some(*s) == from).unwrap_or(0);
+        let mut plan = self.plan.iter().cycle().skip(from).take(self.plan.len());
+        plan.find_map(|s| whole(*s))
+    }
+}
+
 trait StreamingBacking: Send {
     fn read_scene_stereo(&mut self, scene_idx: usize, start_frame: u64, out: &mut [f32]);
     fn read_join_stereo(&mut self, from: Edge, to: Edge, start_frame: u64, out: &mut [f32]);
@@ -515,6 +794,7 @@ enum SongBacking {
         join_edges: Arc<[(Edge, Edge)]>,
         scratch: Vec<f32>,
     },
+    Arriving(Arc<Arrival>),
 }
 
 /// Copies what the director names, frame by frame. Nothing is mixed: one segment sounds at a time.
@@ -575,7 +855,7 @@ impl SongPlayer {
             self.change();
             let change = self.director.next_change().unwrap_or(u64::MAX);
             let room = (left.len() - done) as u64;
-            let count = room.min(change.saturating_sub(self.frame)).max(1) as usize;
+            let mut count = room.min(change.saturating_sub(self.frame)).max(1) as usize;
             if let Some((segment, at)) = &mut self.sounds {
                 match &mut self.backing {
                     SongBacking::Resident { song, clips } => {
@@ -627,6 +907,32 @@ impl SongPlayer {
                         }
                         *at += count;
                     }
+                    SongBacking::Arriving(arrival) => {
+                        let sound = match *segment {
+                            SegmentRef::Theme(place) => {
+                                arrival.scenes[self.scenes[place.0 as usize]]
+                            }
+                            SegmentRef::Bridge(join) => arrival.joins[join.0 as usize],
+                        };
+                        let block = ((sound as u64) << 32) | (*at / BLOCK) as u64;
+                        arrival.now.store(block, Ordering::Relaxed);
+                        let ready = arrival.ready(sound, *at);
+                        arrival.waits.store(ready.is_none(), Ordering::Relaxed);
+                        let Some(frames) = ready else {
+                            // The song stands still: the rest of the call is silence, and nothing below moves.
+                            arrival.waited.fetch_add(room, Ordering::Relaxed);
+                            left[done..].fill(0.0);
+                            right[done..].fill(0.0);
+                            break;
+                        };
+                        count = count.min(frames.len());
+                        let lanes = left[done..].iter_mut().zip(&mut right[done..]);
+                        for ((l, r), frame) in lanes.zip(&frames[..count]) {
+                            *l = f32::from(frame[0]) / 32_768.0;
+                            *r = f32::from(frame[1]) / 32_768.0;
+                        }
+                        *at += count;
+                    }
                 }
             }
             done += count;
@@ -634,6 +940,12 @@ impl SongPlayer {
         }
 
         let state = self.director.snapshot();
+        if let SongBacking::Arriving(arrival) = &self.backing {
+            let scene = |place: ThemeId| self.scenes[place.0 as usize] as u64;
+            let after = state.pending_theme.map_or(NONE, scene);
+            (arrival.scene).store(scene(state.current_theme), Ordering::Relaxed);
+            arrival.after.store(after, Ordering::Relaxed);
+        }
         controls.publish(
             stay,
             scene,

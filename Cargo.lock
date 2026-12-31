@@ -362,6 +362,7 @@ dependencies = [
 name = "minstrel-fetch"
 version = "0.1.0"
 dependencies = [
+ "aethergate",
  "minstrel-engine",
  "runepact-reader",
  "runepact-writer",
