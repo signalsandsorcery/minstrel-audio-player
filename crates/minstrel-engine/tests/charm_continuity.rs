@@ -1,8 +1,12 @@
 //! What a listener hears while a charm is stopped, shed or switched off: no
 //! non-finite sample, no replayed block, no step that the song itself does not have.
 
+use familiar_charm_abi::{
+    CharmManifest, CharmOutput, MusicalLookaheadFrame, QualityTier, RuneCharmProcessor,
+};
 use minstrel_engine::charm_host::{
-    CharmHost, CharmLookaheadFrame, CharmQualityTier, CharmShedReason, HostedCharm, ThermalPressure,
+    AbiCharmAdapter, CharmHost, CharmLookaheadFrame, CharmQualityTier, CharmShedReason,
+    HostedCharm, ThermalPressure,
 };
 
 const RATE: u32 = 48_000;
@@ -13,6 +17,7 @@ struct Probe {
     gain: f32,
     overlay: f32,
     nan: bool,
+    gives_up: bool,
     runs: u32,
     tier: CharmQualityTier,
 }
@@ -23,6 +28,7 @@ impl Probe {
             gain,
             overlay,
             nan: false,
+            gives_up: false,
             runs: 0,
             tier: CharmQualityTier::Full,
         }
@@ -34,6 +40,10 @@ impl HostedCharm for Probe {
         self.tier = tier;
     }
 
+    fn failed(&self) -> bool {
+        self.gives_up
+    }
+
     fn process_block(
         &mut self,
         _frame: &CharmLookaheadFrame,
@@ -43,6 +53,9 @@ impl HostedCharm for Probe {
         overlay_right: &mut [f32],
     ) {
         self.runs += 1;
+        if self.gives_up {
+            return; // the song as it is, and no overlay
+        }
         for s in song_left.iter_mut().chain(song_right.iter_mut()) {
             *s *= self.gain;
         }
@@ -339,6 +352,42 @@ fn a_non_finite_sample_keeps_a_charm_off() {
     rig.blocks(&mut charm, 1, 10.0);
     charm.nan = false;
     stays_off_until_switched_on(&mut rig, &mut charm, CharmShedReason::NonFiniteOutput);
+}
+
+#[test]
+fn a_charm_that_gives_up_in_a_block_stays_off() {
+    let (mut rig, mut charm) = (Rig::new(), Probe::new(0.5, 0.1));
+    rig.blocks(&mut charm, 20, 10.0);
+    charm.gives_up = true;
+    rig.blocks(&mut charm, 1, 10.0);
+    charm.gives_up = false;
+    stays_off_until_switched_on(&mut rig, &mut charm, CharmShedReason::Failed);
+}
+
+#[test]
+fn the_host_hears_from_an_abi_charm_that_it_gave_up() {
+    struct GaveUp(bool);
+    impl RuneCharmProcessor for GaveUp {
+        fn manifest(&self) -> CharmManifest<'_> {
+            unreachable!("the host does not ask")
+        }
+        fn set_quality(&mut self, _: QualityTier) {}
+        fn failed(&self) -> bool {
+            self.0
+        }
+        fn process_block(
+            &mut self,
+            _: &MusicalLookaheadFrame,
+            _: &mut [f32],
+            _: &mut [f32],
+            _: &mut [f32],
+            _: &mut [f32],
+        ) -> CharmOutput {
+            CharmOutput::default()
+        }
+    }
+    assert!(AbiCharmAdapter(GaveUp(true)).failed());
+    assert!(!AbiCharmAdapter(GaveUp(false)).failed());
 }
 
 #[test]
