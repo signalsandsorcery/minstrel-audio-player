@@ -279,6 +279,92 @@ impl<C: familiar_charm_abi::RuneCharmProcessor> HostedCharm for AbiCharmAdapter<
     }
 }
 
+/// Frames that a charm with a moving dial takes at once.
+const DIAL_STEP_FRAMES: usize = 16;
+
+/// A charm with `N` dials. A dial that is turned glides to its place, from one end to the other in 50 ms: a charm takes a
+/// new value at once, and a jump of an echo's level is a click.
+struct Dialled<C: familiar_charm_abi::RuneCharmProcessor, const N: usize> {
+    charm: AbiCharmAdapter<C>,
+    /// Where the listener put them.
+    wanted: [f32; N],
+    /// Where the charm has them.
+    now: [f32; N],
+    apply: fn(&mut C, [f32; N]),
+}
+
+impl<C: familiar_charm_abi::RuneCharmProcessor, const N: usize> Dialled<C, N> {
+    fn new(charm: C, specs: &[CharmMacroSpec; N], apply: fn(&mut C, [f32; N])) -> Self {
+        let places = specs.map(|spec| spec.default_normalized);
+        Self {
+            charm: AbiCharmAdapter(charm),
+            wanted: places,
+            now: places,
+            apply,
+        }
+    }
+
+    fn turn(&mut self, index: usize, value: f32) -> bool {
+        let Some(dial) = self.wanted.get_mut(index) else {
+            return false;
+        };
+        *dial = value;
+        true
+    }
+
+    /// For a charm that nobody hears yet.
+    fn arrive(&mut self) {
+        self.now = self.wanted;
+        (self.apply)(&mut self.charm.0, self.now);
+    }
+}
+
+impl<C: familiar_charm_abi::RuneCharmProcessor, const N: usize> HostedCharm for Dialled<C, N> {
+    fn set_quality(&mut self, tier: CharmQualityTier) {
+        self.charm.set_quality(tier);
+    }
+
+    fn failed(&self) -> bool {
+        self.charm.failed()
+    }
+
+    fn process_block(
+        &mut self,
+        frame: &CharmLookaheadFrame,
+        song_left: &mut [f32],
+        song_right: &mut [f32],
+        overlay_left: &mut [f32],
+        overlay_right: &mut [f32],
+    ) {
+        let (frames, mut at) = (song_left.len(), 0);
+        let most = DIAL_STEP_FRAMES as f32 * 20.0 / frame.sample_rate_hz.max(1) as f32;
+        while at < frames {
+            let mut end = frames;
+            if self.now != self.wanted {
+                end = frames.min(at + DIAL_STEP_FRAMES);
+                for (now, wanted) in self.now.iter_mut().zip(self.wanted) {
+                    let way = wanted - *now;
+                    *now = if way.abs() <= most {
+                        wanted
+                    } else {
+                        *now + most.copysign(way)
+                    };
+                }
+                (self.apply)(&mut self.charm.0, self.now);
+            }
+            let here = at..end;
+            self.charm.process_block(
+                frame,
+                &mut song_left[here.clone()],
+                &mut song_right[here.clone()],
+                &mut overlay_left[here.clone()],
+                &mut overlay_right[here],
+            );
+            at = end;
+        }
+    }
+}
+
 /// Zero-allocation runtime wrapper combining [`CharmHost`] and the prototype charms for Web and CLI hosts.
 pub struct CharmRuntime {
     host: CharmHost,
@@ -299,10 +385,8 @@ pub struct CharmRuntime {
     beatrify: BeatrifyCharm,
     voice: PreStagedVoiceOverlayCharm,
     hostile: HostileStallCharm,
-    pocket_dub: Box<AbiCharmAdapter<familiar_charm_abi::charms::PocketDubCharm>>,
-    pocket_dub_macros: [f32; 3],
-    deep_work: AbiCharmAdapter<familiar_charm_abi::charms::DeepWorkFocusCharm>,
-    deep_work_macros: [f32; 2],
+    pocket_dub: Box<Dialled<familiar_charm_abi::charms::PocketDubCharm, 3>>,
+    deep_work: Dialled<familiar_charm_abi::charms::DeepWorkFocusCharm, 2>,
     dry_left: Vec<f32>,
     dry_right: Vec<f32>,
     wet_left: Vec<f32>,
@@ -333,19 +417,20 @@ impl CharmRuntime {
             beatrify: BeatrifyCharm::new(),
             voice: PreStagedVoiceOverlayCharm::new(),
             hostile: HostileStallCharm::new(),
-            pocket_dub: Box::new(AbiCharmAdapter(
+            pocket_dub: Box::new(Dialled::new(
                 familiar_charm_abi::charms::PocketDubCharm::default(),
+                &POCKET_DUB_MACROS,
+                |charm, [send, feedback, warmth]| {
+                    charm.set_macros(send * 0.75, feedback * 0.82, 0.05 + warmth * 0.87);
+                },
             )),
-            pocket_dub_macros: [
-                POCKET_DUB_MACROS[0].default_normalized,
-                POCKET_DUB_MACROS[1].default_normalized,
-                POCKET_DUB_MACROS[2].default_normalized,
-            ],
-            deep_work: AbiCharmAdapter(familiar_charm_abi::charms::DeepWorkFocusCharm::default()),
-            deep_work_macros: [
-                DEEP_WORK_MACROS[0].default_normalized,
-                DEEP_WORK_MACROS[1].default_normalized,
-            ],
+            deep_work: Dialled::new(
+                familiar_charm_abi::charms::DeepWorkFocusCharm::default(),
+                &DEEP_WORK_MACROS,
+                |charm, [focus_depth, calm_target]| {
+                    charm.set_macros(focus_depth, (calm_target * 1000.0).round() as u16);
+                },
+            ),
             dry_left: vec![0.0; max_block_frames],
             dry_right: vec![0.0; max_block_frames],
             wet_left: vec![0.0; max_block_frames],
@@ -379,8 +464,8 @@ impl CharmRuntime {
     pub fn macro_param(&self, index: u8) -> Option<f32> {
         let idx = usize::from(index);
         match self.mode {
-            CharmMode::PocketDub => self.pocket_dub_macros.get(idx).copied(),
-            CharmMode::DeepWorkFocus => self.deep_work_macros.get(idx).copied(),
+            CharmMode::PocketDub => self.pocket_dub.wanted.get(idx).copied(),
+            CharmMode::DeepWorkFocus => self.deep_work.wanted.get(idx).copied(),
             CharmMode::None
             | CharmMode::Beatrify
             | CharmMode::VoiceOverlay
@@ -397,29 +482,29 @@ impl CharmRuntime {
 
     /// Updates macro dial `index` on `mode` with a normalized (`0.0..=1.0`) value without allocation.
     ///
-    /// Non-finite inputs or out-of-range dial indices are ignored and return `false`.
+    /// Non-finite inputs or out-of-range dial indices are ignored and return `false`. While the charm is heard, the dial
+    /// glides to its new place, so that turning it makes no click.
     pub fn set_mode_macro_param(&mut self, mode: CharmMode, index: u8, normalized: f32) -> bool {
         if !normalized.is_finite() {
             return false;
         }
         let clamped = normalized.clamp(0.0, 1.0);
         let idx = usize::from(index);
+        let silent = mode != self.mode || self.block_counter == 0;
         match mode {
             CharmMode::PocketDub => {
-                let Some(slot) = self.pocket_dub_macros.get_mut(idx) else {
-                    return false;
-                };
-                *slot = clamped;
-                self.apply_pocket_dub_macros();
-                true
+                let known = self.pocket_dub.turn(idx, clamped);
+                if silent {
+                    self.pocket_dub.arrive();
+                }
+                known
             }
             CharmMode::DeepWorkFocus => {
-                let Some(slot) = self.deep_work_macros.get_mut(idx) else {
-                    return false;
-                };
-                *slot = clamped;
-                self.apply_deep_work_macros();
-                true
+                let known = self.deep_work.turn(idx, clamped);
+                if silent {
+                    self.deep_work.arrive();
+                }
+                known
             }
             CharmMode::None
             | CharmMode::Beatrify
@@ -430,40 +515,10 @@ impl CharmRuntime {
 
     /// Resets all macro dials on the active charm mode to their default positions without allocation.
     pub fn reset_macro_params(&mut self) {
-        match self.mode {
-            CharmMode::PocketDub => {
-                self.pocket_dub_macros = [
-                    POCKET_DUB_MACROS[0].default_normalized,
-                    POCKET_DUB_MACROS[1].default_normalized,
-                    POCKET_DUB_MACROS[2].default_normalized,
-                ];
-                self.apply_pocket_dub_macros();
-            }
-            CharmMode::DeepWorkFocus => {
-                self.deep_work_macros = [
-                    DEEP_WORK_MACROS[0].default_normalized,
-                    DEEP_WORK_MACROS[1].default_normalized,
-                ];
-                self.apply_deep_work_macros();
-            }
-            CharmMode::None
-            | CharmMode::Beatrify
-            | CharmMode::VoiceOverlay
-            | CharmMode::HostileStall => {}
+        let mode = self.mode;
+        for (index, spec) in (0..).zip(mode.macros()) {
+            self.set_mode_macro_param(mode, index, spec.default_normalized);
         }
-    }
-
-    fn apply_pocket_dub_macros(&mut self) {
-        let [send, feedback, warmth] = self.pocket_dub_macros;
-        self.pocket_dub
-            .0
-            .set_macros(send * 0.75, feedback * 0.82, 0.05 + warmth * 0.87);
-    }
-
-    fn apply_deep_work_macros(&mut self) {
-        let [focus_depth, calm_target] = self.deep_work_macros;
-        let energy_permille = (calm_target * 1000.0).round().clamp(0.0, 1000.0) as u16;
-        self.deep_work.0.set_macros(focus_depth, energy_permille);
     }
 
     /// Engages or releases the 50 ms clickless Original Mix bypass without losing the selected mode.
@@ -1764,6 +1819,48 @@ mod tests {
             }
         }
         assert_eq!(song.repeated(), 2);
+    }
+
+    /// A tone has no edges of its own: the second difference of its samples is small, and a jump of the sound stands out.
+    #[test]
+    fn a_dial_that_is_turned_at_once_makes_no_click() {
+        const RATE: usize = 48_000;
+        let roughest = |samples: &[f32]| {
+            samples
+                .windows(3)
+                .map(|w| (w[0] - 2.0 * w[1] + w[2]).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        for mode in [CharmMode::PocketDub, CharmMode::DeepWorkFocus] {
+            for dial in 0..mode.macros().len() as u8 {
+                for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
+                    let mut runtime = CharmRuntime::new(RATE as u32, 512);
+                    runtime.set_mode(mode);
+                    assert!(runtime.set_macro_param(dial, from));
+                    let mut sound: Vec<f32> = (0..8 * RATE)
+                        .flat_map(|frame| [0.3 * (frame as f32 * 0.02).sin(); 2])
+                        .collect();
+                    let (before, after) = sound.split_at_mut(4 * RATE * 2);
+                    before
+                        .chunks_mut(1_024)
+                        .for_each(|block| runtime.process_interleaved_in_place(block));
+                    assert!(runtime.set_macro_param(dial, to));
+                    after
+                        .chunks_mut(1_024)
+                        .for_each(|block| runtime.process_interleaved_in_place(block));
+                    let left: Vec<f32> = sound.as_chunks::<2>().0.iter().map(|p| p[0]).collect();
+                    let (calm, turned) = (
+                        roughest(&left[2 * RATE..4 * RATE]).max(roughest(&left[7 * RATE..])),
+                        roughest(&left[4 * RATE - 2..7 * RATE]),
+                    );
+                    assert!(
+                        turned < calm * 1.5,
+                        "{mode:?} dial {dial} from {from} to {to}: {turned} where the tone has {calm}"
+                    );
+                    assert_eq!(runtime.macro_param(dial), Some(to));
+                }
+            }
+        }
     }
 
     #[test]
