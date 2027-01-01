@@ -17,6 +17,10 @@ pub mod song;
 #[doc = include_str!("../../../README.md")]
 struct Readme;
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct OwnReadme;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;

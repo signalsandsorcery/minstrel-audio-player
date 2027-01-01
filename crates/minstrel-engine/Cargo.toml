@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://signalsandsorcery.com/components/minstrel-audio-player/"
+keywords = ["audio", "player", "interactive-music", "adaptive-music", "gapless"]
+categories = ["multimedia::audio"]
 publish.workspace = true
 description = "Headless 6-platform audio player engine built on Signals & Sorcery Rust components (Simple -> Multi-Stem -> Nonlinear Interactive)."
 
