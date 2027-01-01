@@ -87,6 +87,13 @@ typedef struct MinstrelSnapshot {
     float    rms_meter;
 } MinstrelSnapshot;
 
+/* The change that is pending, and when it comes; read via `minstrel_get_pending`. */
+typedef struct MinstrelPending {
+    uint64_t song_frame; /* where the scene is left, in the unit of audible_song_frame; UINT64_MAX if not known */
+    uint32_t theme;      /* UINT32_MAX if none, or for the end of the song */
+    uint32_t by;         /* 0 nothing or not known, 1 the song by itself, 2 the listener */
+} MinstrelPending;
+
 /* What is heard, one output latency behind what was rendered; read via `minstrel_get_presentation`. */
 typedef struct MinstrelPresentation {
     uint64_t rendered_frames;      /* silence while paused included */
@@ -160,6 +167,7 @@ int32_t minstrel_request_seek(MinstrelPlayer* player, uint64_t target_frame);
 
 uint32_t minstrel_stem_count(const MinstrelPlayer* player);
 int32_t  minstrel_get_snapshot(const MinstrelPlayer* player, MinstrelSnapshot* out_snapshot);
+int32_t  minstrel_get_pending(const MinstrelPlayer* player, MinstrelPending* out_pending);
 
 /* Audio-visual sync: lyrics, lights and video belong with what is heard */
 int32_t minstrel_set_output_latency_frames(MinstrelPlayer* player, uint32_t frames);

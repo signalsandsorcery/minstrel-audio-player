@@ -41,6 +41,18 @@ The page does not show these answers yet.
 `presentation_ptr()` then points to 10 doubles for the scene, the frame and the time that are heard now, for lyrics and
 lights. Their order is in `minstrel-web`'s source. The page does not draw with them yet.
 
+## When the next scene comes
+
+Two exports say more about the scene that `pending_theme()` names, as of the last rendered block:
+
+| Export | Value |
+|---|---|
+| `pending_by()` | 0 nothing is pending, or not known. 1 the song goes on by itself. 2 the listener asked for it. 2 without a pending scene is the end of the song, asked for with `finish()`. |
+| `pending_song_frame()` | Where in the song the scene that plays is left, or -1. Take away the seventh number of `presentation_ptr()`, divide by 48,000, and you have the seconds that are still heard before the change. |
+
+Ask for the scene that comes anyway, and the change stays the song's own. A request made during a transition has no frame
+until the transition ends. The built-in piece answers 0 and -1; songs from a file answer in full.
+
 ## Stay
 
 The worklet takes two more messages and sends one. The page has no Stay button yet.

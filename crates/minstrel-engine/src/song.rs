@@ -1501,11 +1501,15 @@ impl SongPlayer {
             let waits = self.waiting && self.again.is_none();
             arrival.waits.store(waits, Ordering::Relaxed);
         }
+        let coming = self.director.pending();
         controls.publish(
             stay,
             scene,
             Some(state.current_theme),
-            state.pending_theme,
+            coming
+                .map(|change| change.to)
+                .filter(|to| *to != ThemeId::END),
+            coming.into(),
             state.held_boundary.is_some(),
         );
         if state.end_frame.is_some_and(|end| self.frame >= end) {
@@ -1543,11 +1547,15 @@ impl SongPlayer {
         self.jump = state.loop_count > 0;
         let ended = state.end_frame.is_some_and(|end| self.frame >= end);
         controls.finished.store(ended, Ordering::Release);
+        let coming = self.director.pending();
         controls.publish(
             None,
             None,
             Some(state.current_theme),
-            state.pending_theme,
+            coming
+                .map(|change| change.to)
+                .filter(|to| *to != ThemeId::END),
+            coming.into(),
             state.held_boundary.is_some(),
         );
     }
@@ -1597,11 +1605,15 @@ impl SongPlayer {
             state.end_frame.is_some_and(|end| self.frame >= end),
             Ordering::Release,
         );
+        let coming = self.director.pending();
         controls.publish(
             None,
             None,
             Some(state.current_theme),
-            state.pending_theme,
+            coming
+                .map(|change| change.to)
+                .filter(|to| *to != ThemeId::END),
+            coming.into(),
             state.held_boundary.is_some(),
         );
         Ok(())

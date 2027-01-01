@@ -415,6 +415,25 @@ pub extern "C" fn pending_theme() -> u32 {
     })
 }
 
+/// Whose change is pending, as of the last rendered block: 0 none, or not known; 1 the song goes on by itself; 2 the
+/// listener asked for it. 2 with no [`pending_theme`] is the end of the song, asked for with [`finish`].
+#[unsafe(no_mangle)]
+pub extern "C" fn pending_by() -> u32 {
+    STATE.with_borrow(|s| s.as_ref().map_or(0, |st| st.controls.coming().by.number()))
+}
+
+/// Where in the song the scene that plays is left for the pending change, in frames, or -1 when that is not known. Take
+/// away the audible song frame of [`presentation_ptr`] and what is left is still heard before the change, in frames of
+/// the song (48,000 a second).
+#[unsafe(no_mangle)]
+pub extern "C" fn pending_song_frame() -> f64 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|st| st.controls.coming().song_frame)
+            .map_or(-1.0, |frame| frame as f64)
+    })
+}
+
 /// Sets master gain in dB.
 #[unsafe(no_mangle)]
 pub extern "C" fn set_gain_db(db: f32) {

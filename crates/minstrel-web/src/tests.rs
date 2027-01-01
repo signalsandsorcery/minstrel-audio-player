@@ -51,6 +51,7 @@ fn before_the_start_every_export_answers_and_nothing_sounds() {
     assert!(output_ptr(0).is_null());
     assert_eq!((scene_report(), stay_report()), (0, 0));
     assert_eq!((current_theme(), pending_theme()), (NO_SCENE, NO_SCENE));
+    assert_eq!((pending_by(), pending_song_frame()), (0, -1.0));
     assert!(!stay_held());
     assert_eq!((meter_peak(), meter_rms()), (0.0, 0.0));
 }

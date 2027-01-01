@@ -40,9 +40,9 @@ use scriptorium_codec::decode_any_bytes;
 #[cfg(test)]
 use scriptorium_codec::qoa;
 use wayfinder::{
-    BridgeId, BridgeSpec, Director, DirectorAction, DirectorState, MacroId, RequestAccepted,
-    RequestRefusal, SegmentRef, StayAccepted, StayRefusal, SyncRule, ThemeId, ThemeSpec,
-    TransitionEdge, TransitionGraph, TransitionKind,
+    BridgeId, BridgeSpec, Director, DirectorAction, DirectorState, MacroId, PendingChange,
+    RequestAccepted, RequestRefusal, SegmentRef, StayAccepted, StayRefusal, SyncRule, ThemeId,
+    ThemeSpec, TransitionEdge, TransitionGraph, TransitionKind,
 };
 
 /// Maximum number of discrete stem buses controllable and renderable without RT allocation.
@@ -287,7 +287,7 @@ pub struct SceneReport {
     pub code: SceneCode,
 }
 
-/// Everything the controls report about scenes and Stay, as of the end of one audio block. The five values
+/// Everything the controls report about scenes and Stay, as of the end of one audio block. The values
 /// belong together: they are never a mix of two blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControlSnapshot {
@@ -301,6 +301,61 @@ pub struct ControlSnapshot {
     pub current: Option<ThemeId>,
     /// The destination of the pending scene change.
     pub pending: Option<ThemeId>,
+    /// When the pending change comes, and whether it is the listener's or the arrangement's.
+    pub coming: Coming,
+}
+
+/// When a [`song`] leaves the scene that plays, and whose wish that is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coming {
+    /// Whose change is pending.
+    pub by: ComingBy,
+    /// Where in the song the scene is left, in the unit of [`PresentationClock::audible_song_frame`], so that the
+    /// difference of the two is what is still heard before the change. `None` while nothing is pending, and while a
+    /// request waits for a transition to end.
+    pub song_frame: Option<u64>,
+}
+
+/// Whose change is pending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum ComingBy {
+    /// Nothing is pending, or this is not a [`song`]: an interactive graph on a beat grid does not say.
+    #[default]
+    Unknown = 0,
+    /// The arrangement goes on by itself. It stays the arrangement's when the listener asks for the same scene.
+    Arrangement = 1,
+    /// The listener asked for it: a scene, or the end of the song ([`ControlSnapshot::pending`] is `None` then).
+    Listener = 2,
+}
+
+impl ComingBy {
+    /// The value as a number, 0 to 2. Stable.
+    pub fn number(self) -> u32 {
+        self as u32
+    }
+
+    fn from_number(number: u32) -> Self {
+        match number {
+            1 => ComingBy::Arrangement,
+            2 => ComingBy::Listener,
+            _ => ComingBy::Unknown,
+        }
+    }
+}
+
+impl From<Option<PendingChange>> for Coming {
+    fn from(change: Option<PendingChange>) -> Self {
+        change.map_or_else(Self::default, |change| Self {
+            by: if change.asked {
+                ComingBy::Listener
+            } else {
+                ComingBy::Arrangement
+            },
+            song_frame: change.exit_frame,
+        })
+    }
 }
 
 /// The report word that follows `word` and carries `code`: the serial in the upper 24 bits, the code's number
@@ -608,7 +663,7 @@ pub struct MinstrelControls {
     finished: AtomicBool,
     /// A Stay or a withdrawal waiting for the audio thread (`STAY_NONE` = none).
     stay_command: AtomicU32,
-    /// Guards the five report values below: even while they are whole, odd while the audio thread writes them.
+    /// Guards the report values below: even while they are whole, odd while the audio thread writes them.
     report_guard: AtomicU32,
     /// The latest Stay answer: the serial in the upper 24 bits, the code's number in the lower 8.
     stay_report: AtomicU32,
@@ -618,6 +673,10 @@ pub struct MinstrelControls {
     current_theme: AtomicU32,
     /// The destination of the scene change that is pending (`u32::MAX` = none).
     pending_change: AtomicU32,
+    /// Whose change is pending ([`ComingBy::number`]).
+    coming_by: AtomicU32,
+    /// The song frame it comes at, lower and upper half (all ones = not known).
+    coming_at: [AtomicU32; 2],
     /// Whether a Stay holds the next pass end.
     stay_held: AtomicBool,
     /// The output latency the host gave, in frames (`u32::MAX` = none).
@@ -652,6 +711,8 @@ impl Default for MinstrelControls {
             scene_report: AtomicU32::new(0),
             current_theme: AtomicU32::new(u32::MAX),
             pending_change: AtomicU32::new(u32::MAX),
+            coming_by: AtomicU32::new(0),
+            coming_at: [const { AtomicU32::new(u32::MAX) }; 2],
             stay_held: AtomicBool::new(false),
             output_latency: AtomicU32::new(u32::MAX),
             presentation: Published::default(),
@@ -844,7 +905,11 @@ impl MinstrelControls {
                 let current = self.current_theme.load(Ordering::SeqCst);
                 let pending = self.pending_change.load(Ordering::SeqCst);
                 let held = self.stay_held.load(Ordering::SeqCst);
-                // Unchanged guard: no write began since the first read, so the five values are one block's.
+                let by = self.coming_by.load(Ordering::SeqCst);
+                let at = self.coming_at.each_ref();
+                let at = at.map(|half| u64::from(half.load(Ordering::SeqCst)));
+                let at = (at[1] << 32) | at[0];
+                // Unchanged guard: no write began since the first read, so the values are one block's.
                 if self.report_guard.load(Ordering::SeqCst) == guard {
                     return ControlSnapshot {
                         stay: StayReport {
@@ -858,6 +923,10 @@ impl MinstrelControls {
                         held,
                         current: (current != u32::MAX).then_some(ThemeId(current)),
                         pending: (pending != u32::MAX).then_some(ThemeId(pending)),
+                        coming: Coming {
+                            by: ComingBy::from_number(by),
+                            song_frame: (at != u64::MAX).then_some(at),
+                        },
                     };
                 }
             }
@@ -906,6 +975,11 @@ impl MinstrelControls {
         self.snapshot().pending
     }
 
+    /// When the pending change comes, and whose it is. One value of [`MinstrelControls::snapshot`].
+    pub fn coming(&self) -> Coming {
+        self.snapshot().coming
+    }
+
     /// Audio thread only: publishes the state at the end of a block, with the answers given in it. Each answer
     /// takes the next serial of its kind. A block that changed nothing writes nothing.
     fn publish(
@@ -914,6 +988,7 @@ impl MinstrelControls {
         scene: Option<SceneCode>,
         current: Option<ThemeId>,
         pending: Option<ThemeId>,
+        coming: Coming,
         held: bool,
     ) {
         let old_stay = self.stay_report.load(Ordering::Relaxed);
@@ -922,10 +997,16 @@ impl MinstrelControls {
         let new_scene = scene.map_or(old_scene, |code| next_report(old_scene, code.number()));
         let current = theme_word(current);
         let pending = theme_word(pending);
+        let at = coming.song_frame.unwrap_or(u64::MAX);
+        let at = [at as u32, (at >> 32) as u32];
+        let by = coming.by.number();
         if new_stay == old_stay
             && new_scene == old_scene
             && self.current_theme.load(Ordering::Relaxed) == current
             && self.pending_change.load(Ordering::Relaxed) == pending
+            && self.coming_by.load(Ordering::Relaxed) == by
+            && self.coming_at[0].load(Ordering::Relaxed) == at[0]
+            && self.coming_at[1].load(Ordering::Relaxed) == at[1]
             && self.stay_held.load(Ordering::Relaxed) == held
         {
             return;
@@ -939,6 +1020,9 @@ impl MinstrelControls {
         self.scene_report.store(new_scene, Ordering::SeqCst);
         self.current_theme.store(current, Ordering::SeqCst);
         self.pending_change.store(pending, Ordering::SeqCst);
+        self.coming_by.store(by, Ordering::SeqCst);
+        self.coming_at[0].store(at[0], Ordering::SeqCst);
+        self.coming_at[1].store(at[1], Ordering::SeqCst);
         self.stay_held.store(held, Ordering::SeqCst);
         self.report_guard
             .store(guard.wrapping_add(2), Ordering::SeqCst);
@@ -1944,6 +2028,7 @@ impl MinstrelProcess {
                     None,
                     Some(snap.current_theme),
                     snap.pending_theme,
+                    Coming::default(),
                     snap.held_boundary.is_some(),
                 );
             }
@@ -2147,6 +2232,7 @@ impl MinstrelProcess {
                     None,
                     Some(snap.current_theme),
                     snap.pending_theme,
+                    Coming::default(),
                     snap.held_boundary.is_some(),
                 );
             }
@@ -2542,6 +2628,7 @@ impl MinstrelProcess {
                     scene_answer,
                     Some(now.current_theme),
                     now.pending_theme,
+                    Coming::default(),
                     now.held_boundary.is_some(),
                 );
             }
@@ -2678,7 +2765,8 @@ impl MinstrelProcess {
             let scene = (self.controls.pending_theme.swap(u32::MAX, Ordering::AcqRel) != u32::MAX)
                 .then_some(SceneCode::Unsupported);
             if stay.is_some() || scene.is_some() {
-                self.controls.publish(stay, scene, None, None, false);
+                self.controls
+                    .publish(stay, scene, None, None, Coming::default(), false);
             }
         }
 
@@ -3010,6 +3098,7 @@ impl MinstrelProcess {
                     scene_answer,
                     Some(now.current_theme),
                     now.pending_theme,
+                    Coming::default(),
                     now.held_boundary.is_some(),
                 );
             }
@@ -3863,6 +3952,10 @@ mod tests {
                     Some(SceneCode::Queued),
                     Some(ThemeId(n)),
                     Some(ThemeId(n + 1)),
+                    Coming {
+                        by: ComingBy::Listener,
+                        song_frame: Some(u64::from(n) * 48_000),
+                    },
                     n % 2 == 1,
                 );
             }
@@ -3889,13 +3982,21 @@ mod tests {
 
         // A block that changes nothing writes nothing, and an answer alone moves only its own serial.
         let before = controls.snapshot();
-        controls.publish(None, None, before.current, before.pending, before.held);
+        controls.publish(
+            None,
+            None,
+            before.current,
+            before.pending,
+            before.coming,
+            before.held,
+        );
         assert_eq!(controls.snapshot(), before);
         controls.publish(
             None,
             Some(SceneCode::Unknown),
             before.current,
             before.pending,
+            before.coming,
             before.held,
         );
         let after = controls.snapshot();
@@ -4126,6 +4227,7 @@ mod tests {
                             held: true,
                             current: Some(ThemeId(1)),
                             pending: None,
+                            coming: Coming::default(),
                         }
                     );
                     assert!(controls.stay_held());

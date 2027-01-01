@@ -341,6 +341,14 @@ fn vfs_pak_streaming_sasplay_renders_bit_identical_to_resident() {
                 minstrel_render_interleaved(p_vfs, out_vfs.as_mut_ptr(), 512, 2),
                 MINSTREL_OK
             );
+            let (mut res, mut vfs) = (MinstrelPending::default(), MinstrelPending::default());
+            assert_eq!(minstrel_get_pending(p_res, &mut res), MINSTREL_OK);
+            assert_eq!(minstrel_get_pending(p_vfs, &mut vfs), MINSTREL_OK);
+            assert_eq!(res, vfs, "block {block}");
+            // The song goes on to its second scene by itself, and asking for that scene changes nothing.
+            assert_eq!(res.by, 1);
+            assert_ne!(res.theme, u32::MAX);
+            assert!(res.song_frame > 48 * 512 && res.song_frame != u64::MAX);
             assert_eq!(
                 out_res, out_vfs,
                 "VFS streaming block {block} differed from resident playback"
@@ -407,6 +415,10 @@ fn what_is_heard_lags_by_the_latency_and_runs_on_into_the_next_clip() {
         let null = std::ptr::null_mut();
         assert_eq!(
             minstrel_get_presentation(player, null),
+            MINSTREL_ERR_NULL_PTR
+        );
+        assert_eq!(
+            minstrel_get_pending(player, std::ptr::null_mut()),
             MINSTREL_ERR_NULL_PTR
         );
         assert_eq!(

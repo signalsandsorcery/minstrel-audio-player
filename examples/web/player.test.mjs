@@ -288,3 +288,38 @@ test('the first scene of a song can wait like any other, and no scene has a numb
   player.process(FRAMES);
   assert.deepEqual([player.scene_report() & 0xff, player.pending_theme()], [SCENE.queued, first]);
 });
+
+test('a page can say when the next scene comes, and who asked for it', () => {
+  const BY = { nobody: 0, song: 1, listener: 2 };
+  const player = engine();
+  assert.deepEqual([player.pending_by(), player.pending_song_frame()], [BY.nobody, NONE], 'before the song is opened');
+  player.open(song('two-scenes'), false);
+  let blocks = 0;
+  const play = () => { player.process(FRAMES); blocks++; };
+  const pending = () => [player.pending_theme(), player.pending_by()];
+  const heard = () => new Float64Array(player.memory.buffer, player.presentation_ptr(), 10)[6];
+  const [first, second] = [player.theme_of_scene(0), player.theme_of_scene(1)];
+
+  play();
+  while (player.pending_by() === BY.nobody) play(); // advance past opening intro join clip into Scene 0
+  assert.deepEqual(pending(), [second, BY.song]);
+  const leaves = player.pending_song_frame();
+  const left = leaves - heard();
+  assert.ok(left > 0);
+  for (let i = 0; i < 100; i++) play();
+  assert.equal(player.pending_song_frame(), leaves, 'it does not move');
+  assert.equal(leaves - heard(), left - 100 * FRAMES, 'and comes nearer');
+  while (player.current_theme() === first) play();
+  assert.ok(Math.abs(blocks * FRAMES - leaves) <= FRAMES, 'the scene changes there');
+
+  // Here the song would end. The listener goes back instead.
+  for (let i = 0; i < 300; i++) play();
+  assert.deepEqual(pending(), [NONE, BY.song]);
+  player.trigger_theme(first);
+  play();
+  assert.deepEqual(pending(), [first, BY.listener]);
+  assert.ok(player.pending_song_frame() > blocks * FRAMES);
+  player.finish();
+  play();
+  assert.deepEqual(pending(), [NONE, BY.listener], 'the end, asked for');
+});

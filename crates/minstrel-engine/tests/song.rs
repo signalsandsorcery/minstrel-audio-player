@@ -5,7 +5,7 @@ mod listener;
 
 use listener::Listener;
 use minstrel_engine::song::{Ending, Limits, PHONE, PlayableSong, open_song, open_song_with};
-use minstrel_engine::{SceneCode, StayCode};
+use minstrel_engine::{ComingBy, SceneCode, StayCode};
 use runepact_reader::{Code, Span};
 use serde_json::{Value, json};
 
@@ -99,9 +99,33 @@ fn a_scene_asked_for_comes_through_its_own_join() {
     listener.hear_to(second + 256);
     assert_eq!(listener.controls.scene_report().code, SceneCode::Queued);
     assert_eq!(listener.controls.pending_change(), Some(first));
+    // The second scene is left where its own samples end.
+    let coming = listener.controls.coming();
+    let leaves = expected(&song, &[0, 1], Some(0), false).len() as u64 / 2;
+    assert_eq!(coming.by, ComingBy::Listener);
+    assert_eq!(coming.song_frame, Some(leaves));
     let whole = expected(&song, &[0, 1, 0, 1], None, true);
     listener.hear_to(whole.len() / 2);
     same(&listener.heard, &whole);
+}
+
+#[test]
+fn the_song_says_when_it_goes_on_by_itself() {
+    let song = song();
+    let mut listener = Listener::new(&song, Ending::Stop, 128);
+    let intro = song.song().step(None, 0, Some(1)).unwrap().join.frames.len();
+    listener.hear_to(intro + 128);
+    let coming = listener.controls.coming();
+    let leaves = expected(&song, &[0], Some(1), false).len() as u64 / 2;
+    assert_eq!(coming.by, ComingBy::Arrangement);
+    assert_eq!(coming.song_frame, Some(leaves));
+    assert_eq!(listener.controls.pending_change(), song.theme(1));
+
+    // The end is a change too, but no scene.
+    listener.controls.request_finish();
+    listener.hear_to(intro + 256);
+    assert_eq!(listener.controls.coming().by, ComingBy::Listener);
+    assert_eq!(listener.controls.pending_change(), None);
 }
 
 #[test]

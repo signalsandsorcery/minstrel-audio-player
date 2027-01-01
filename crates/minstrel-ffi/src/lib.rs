@@ -105,6 +105,19 @@ pub struct MinstrelSnapshot {
     pub rms_meter: f32,
 }
 
+/// The change that is pending, and when it comes ([`minstrel_get_pending`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinstrelPending {
+    /// Where in the song the scene that plays is left (`u64::MAX` if not known). Take away
+    /// [`MinstrelPresentation::audible_song_frame`] and what is left is still heard before the change.
+    pub song_frame: u64,
+    /// The scene/place ID it leads to (`u32::MAX` if none, or for the end of the song).
+    pub theme: u32,
+    /// `0` nothing is pending or not known, `1` the song goes on by itself, `2` the listener asked for it.
+    pub by: u32,
+}
+
 /// What is heard, one output latency behind what was rendered ([`minstrel_get_presentation`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -707,6 +720,26 @@ pub unsafe extern "C" fn minstrel_get_snapshot(
             reserved: 0,
             peak_meter: p.controls.meters.peak(),
             rms_meter: p.controls.meters.rms(),
+        };
+    }
+    MINSTREL_OK
+}
+
+/// Reads the pending change, all of one audio block, into `*out_pending`. Safe from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn minstrel_get_pending(
+    player: *const MinstrelPlayer,
+    out_pending: *mut MinstrelPending,
+) -> i32 {
+    if player.is_null() || out_pending.is_null() {
+        return MINSTREL_ERR_NULL_PTR;
+    }
+    let snap = unsafe { &*player }.controls.snapshot();
+    unsafe {
+        *out_pending = MinstrelPending {
+            song_frame: snap.coming.song_frame.unwrap_or(u64::MAX),
+            theme: snap.pending.map_or(u32::MAX, |theme| theme.0),
+            by: snap.coming.by.number(),
         };
     }
     MINSTREL_OK

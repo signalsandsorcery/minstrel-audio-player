@@ -907,7 +907,7 @@ dependencies = [
 [[package]]
 name = "wayfinder"
 version = "0.2.0"
-source = "git+https://github.com/signalsandsorcery/wayfinder-interactive-music?rev=ae72d64b01bb4a2c7ff18779e5fbffaa38ca67c4#ae72d64b01bb4a2c7ff18779e5fbffaa38ca67c4"
+source = "git+https://github.com/signalsandsorcery/wayfinder-interactive-music?rev=0a7ed9d0f6f8f9bed65421e5e1ec63fea56130d6#0a7ed9d0f6f8f9bed65421e5e1ec63fea56130d6"
 dependencies = [
  "orrery-time",
 ]
