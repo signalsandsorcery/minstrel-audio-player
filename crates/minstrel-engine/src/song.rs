@@ -73,6 +73,8 @@ pub struct PlayableSong {
     places: Vec<usize>,
     /// The audio of each join. A join's id is its position here.
     clips: Arc<[Clip]>,
+    /// For each join (`BridgeId`), `enter_at - clip_frames` so bridge playback aligns to the incoming scene's downbeat `0`.
+    bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
 }
@@ -108,14 +110,17 @@ fn playable(song: Arc<Song>, places: Vec<usize>, first: usize) -> Result<Playabl
         song: &song,
         ids: BTreeMap::new(),
         clips: Vec::new(),
+        offsets: Vec::new(),
     };
     let stop = graph(&mut joins, &places, first, Ending::Stop)?;
     let start_over = graph(&mut joins, &places, first, Ending::StartOver)?;
     let clips = joins.clips.into();
+    let bridge_offsets = joins.offsets.into();
     Ok(PlayableSong {
         song,
         places,
         clips,
+        bridge_offsets,
         stop,
         start_over,
     })
@@ -126,6 +131,7 @@ struct Joins<'a> {
     song: &'a Song,
     ids: BTreeMap<(Edge, Edge), BridgeId>,
     clips: Vec<Clip>,
+    offsets: Vec<i64>,
 }
 
 impl Joins<'_> {
@@ -135,6 +141,7 @@ impl Joins<'_> {
         let clip = (frames > 0).then(|| {
             let id = *self.ids.entry((from, to)).or_insert_with(|| {
                 self.clips.push(join.clip.clone());
+                self.offsets.push(join.enter_at as i64 - frames as i64);
                 BridgeId(self.clips.len() as u32 - 1)
             });
             (id, frames)
@@ -267,12 +274,20 @@ impl PlayableSong {
         let mut director = JoinDirector::new(graph.clone());
         // The artist's Stay repeats its passage once in a visit.
         director.set_stay_limit(1);
+        let tempos = self
+            .song
+            .scenes
+            .iter()
+            .map(|s| bpm_to_milli(s.bpm))
+            .collect();
         let player = SongPlayer::new(
             SongBacking::Resident {
                 song: Arc::clone(&self.song),
                 clips: Arc::clone(&self.clips),
             },
             self.places.clone(),
+            tempos,
+            Arc::clone(&self.bridge_offsets),
             director,
         );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
@@ -285,6 +300,7 @@ pub struct StreamingPlayableSong<R: ReadAt> {
     reader: StreamingSong<R>,
     places: Vec<usize>,
     join_edges: Arc<[(Edge, Edge)]>,
+    bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
 }
@@ -351,14 +367,17 @@ fn open_streaming_impl<R: ReadAt>(
         reader: &reader,
         ids: BTreeMap::new(),
         edges: Vec::new(),
+        offsets: Vec::new(),
     };
     let stop = streaming_graph(&mut joins, &places, 0, Ending::Stop)?;
     let start_over = streaming_graph(&mut joins, &places, 0, Ending::StartOver)?;
     let join_edges = joins.edges.into();
+    let bridge_offsets = joins.offsets.into();
     Ok(StreamingPlayableSong {
         reader,
         places,
         join_edges,
+        bridge_offsets,
         stop,
         start_over,
     })
@@ -368,6 +387,7 @@ struct StreamingJoins<'a, R: ReadAt> {
     reader: &'a StreamingSong<R>,
     ids: BTreeMap<(Edge, Edge), BridgeId>,
     edges: Vec<(Edge, Edge)>,
+    offsets: Vec<i64>,
 }
 
 impl<R: ReadAt> StreamingJoins<'_, R> {
@@ -377,6 +397,7 @@ impl<R: ReadAt> StreamingJoins<'_, R> {
         let clip = (frames > 0).then(|| {
             let id = *self.ids.entry((from, to)).or_insert_with(|| {
                 self.edges.push((from, to));
+                self.offsets.push(join.enter_at as i64 - frames as i64);
                 BridgeId(self.edges.len() as u32 - 1)
             });
             (id, frames)
@@ -458,6 +479,12 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
         };
         let mut director = JoinDirector::new(graph);
         director.set_stay_limit(1);
+        let tempos = self
+            .reader
+            .scenes()
+            .iter()
+            .map(|s| bpm_to_milli(s.bpm))
+            .collect();
         let player = SongPlayer::new(
             SongBacking::Streaming {
                 reader: Box::new(self.reader),
@@ -465,6 +492,8 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
                 scratch: vec![0.0; 1024],
             },
             self.places,
+            tempos,
+            self.bridge_offsets,
             director,
         );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
@@ -525,6 +554,7 @@ pub struct ArrivingSong {
     order: Vec<usize>,
     stay_place: Option<usize>,
     places: Vec<usize>,
+    bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
 }
@@ -604,6 +634,7 @@ pub fn open_arriving_song<R: ReadAt>(
         order: reader.order().to_vec(),
         stay_place: reader.stay().map(|stay| stay.place),
         places: song.places,
+        bridge_offsets: song.bridge_offsets,
         stop: song.stop,
         start_over: song.start_over,
     };
@@ -687,9 +718,16 @@ impl ArrivingSong {
         self.arrival.scene.store(NONE, Ordering::Relaxed);
         self.arrival.after.store(NONE, Ordering::Relaxed);
         self.arrival.waits.store(false, Ordering::Relaxed);
+        let tempos = self
+            .feel
+            .iter()
+            .map(|&(bpm, _)| bpm_to_milli(bpm))
+            .collect();
         let player = SongPlayer::new(
             SongBacking::Arriving(Arc::clone(&self.arrival)),
             self.places.clone(),
+            tempos,
+            Arc::clone(&self.bridge_offsets),
             director,
         );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
@@ -806,6 +844,10 @@ pub(crate) struct SongPlayer {
     backing: SongBacking,
     /// The scene of each place.
     scenes: Vec<usize>,
+    /// Tempo of each scene in milli-BPM, where the song specifies one.
+    tempos: Box<[Option<u32>]>,
+    /// For each join (`BridgeId`), `enter_at - clip_frames`.
+    bridge_offsets: Arc<[i64]>,
     director: JoinDirector,
     /// Room for the director's actions: at most four come back at once.
     actions: Vec<DirectorAction>,
@@ -824,12 +866,25 @@ pub(crate) struct SongPlayer {
 /// Changes that can wait to be taken. A block has one or two.
 const CHANGES: usize = 16;
 
+fn bpm_to_milli(bpm: Option<f64>) -> Option<u32> {
+    let bpm = bpm.filter(|&b| b.is_finite() && b > 0.0)?;
+    Some((bpm * 1000.0).round().clamp(1_000.0, 999_000.0) as u32)
+}
+
 impl SongPlayer {
-    fn new(backing: SongBacking, scenes: Vec<usize>, director: JoinDirector) -> Self {
+    fn new(
+        backing: SongBacking,
+        scenes: Vec<usize>,
+        tempos: Box<[Option<u32>]>,
+        bridge_offsets: Arc<[i64]>,
+        director: JoinDirector,
+    ) -> Self {
         let theme = director.snapshot().current_theme;
         Self {
             backing,
             scenes,
+            tempos,
+            bridge_offsets,
             director,
             actions: Vec::with_capacity(8),
             sounds: None,
@@ -837,6 +892,27 @@ impl SongPlayer {
             theme,
             changes: Vec::with_capacity(CHANGES),
             waiting: false,
+        }
+    }
+
+    pub(crate) fn scene_milli_bpm(&self) -> Option<u32> {
+        let scene_idx = *self.scenes.get(self.theme.0 as usize)?;
+        self.tempos.get(scene_idx).copied().flatten()
+    }
+
+    /// Signed scene-local frame (`48_000 Hz`, where `0` is Bar 1, Beat 1 of the active/incoming scene) at the end of the
+    /// last rendered block, or `None` while waiting in silence or after the song ends.
+    pub(crate) fn scene_frame(&self) -> Option<i64> {
+        if self.waiting {
+            return None;
+        }
+        match self.sounds {
+            Some((SegmentRef::Theme(_), at)) => Some(at as i64),
+            Some((SegmentRef::Bridge(id), at)) => {
+                let offset = self.bridge_offsets.get(id.0 as usize).copied().unwrap_or(0);
+                Some(at as i64 + offset)
+            }
+            None => None,
         }
     }
 

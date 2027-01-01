@@ -5,7 +5,7 @@
 //! sacrificed before base `.sasplay` audio playback can suffer a glitch,
 //! dropout, or non-finite output sample.
 
-use crate::presentation::{PresentationClock, frames_to_ns};
+use crate::presentation::{PresentationClock, SceneBeatSync, frames_to_ns};
 
 /// Graduated 4-stage quality tier driven by the host supervisor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -248,6 +248,8 @@ pub struct CharmRuntime {
     tick_remainder: u64,
     block_counter: u64,
     presentation: PresentationClock,
+    pending_scene_beat: Option<SceneBeatSync>,
+    standing_still: bool,
     /// Frames processed since `presentation` was set.
     frames_since: u64,
     beatrify: BeatrifyCharm,
@@ -279,6 +281,8 @@ impl CharmRuntime {
             tick_remainder: 0,
             block_counter: 0,
             presentation: PresentationClock::default(),
+            pending_scene_beat: None,
+            standing_still: false,
             frames_since: 0,
             beatrify: BeatrifyCharm::new(),
             voice: PreStagedVoiceOverlayCharm::new(),
@@ -334,9 +338,40 @@ impl CharmRuntime {
 
     /// Says what is heard at the callback whose audio is processed next ([`crate::MinstrelControls::presentation`]).
     /// Without it, charms get the time of the audio they process, and no latency.
+    ///
+    /// When the song also reports its active scene tempo and scene-local sample position, [`CharmRuntime`] locks its
+    /// beat and bar phase directly to the active scene so beat- and phrase-synced charms never drift across scene
+    /// transitions, crossfade joins, jumps, or mid-song activation.
     pub fn set_presentation(&mut self, clock: PresentationClock) {
+        if let Some(sb) = clock.scene_beat
+            && sb.milli_bpm > 0
+        {
+            self.milli_bpm = sb.milli_bpm.max(1_000);
+        }
+        self.pending_scene_beat = clock.scene_beat;
         self.presentation = clock;
         self.frames_since = 0;
+    }
+
+    fn sync_scene_beat(&mut self, total_frames: usize) {
+        let Some(sb) = self.pending_scene_beat.take() else {
+            return;
+        };
+        if sb.step <= 0.0 {
+            self.standing_still = true;
+            return;
+        }
+        self.standing_still = false;
+        let start_song_frames = sb.end_scene_frame - (total_frames as f64) * sb.step;
+        let per_tick = u64::from(self.sample_rate_hz) * 60_000;
+        let per_bar = 3_840_i128 * i128::from(per_tick);
+        let start_q16 = (start_song_frames * 65_536.0).round() as i128;
+        let numer = start_q16 * 960 * i128::from(self.milli_bpm) * i128::from(self.sample_rate_hz);
+        let denom = i128::from(crate::song::RATE) << 16;
+        let sub_units = numer.div_euclid(denom);
+        let wrapped = sub_units.rem_euclid(per_bar) as u128;
+        self.position_tick = (wrapped / u128::from(per_tick)) as u64;
+        self.tick_remainder = (wrapped % u128::from(per_tick)) as u64;
     }
 
     /// Says how hot the device is; the next block follows it.
@@ -374,6 +409,7 @@ impl CharmRuntime {
             .min(out_left.len())
             .min(out_right.len())
             .min(self.max_block_frames);
+        self.sync_scene_beat(frames);
         if self.is_passthrough() {
             out_left[..frames].copy_from_slice(&dry_left[..frames]);
             out_right[..frames].copy_from_slice(&dry_right[..frames]);
@@ -384,6 +420,8 @@ impl CharmRuntime {
         let block_idx = self.block_counter;
         match self.mode {
             CharmMode::None | CharmMode::Beatrify => {
+                self.beatrify
+                    .set_sub_tick(self.tick_remainder, self.standing_still);
                 self.host.process_block(
                     &mut self.beatrify,
                     &lookahead,
@@ -396,6 +434,8 @@ impl CharmRuntime {
                 );
             }
             CharmMode::VoiceOverlay => {
+                self.voice
+                    .set_sub_tick(self.tick_remainder, self.standing_still);
                 self.host.process_block(
                     &mut self.voice,
                     &lookahead,
@@ -454,6 +494,7 @@ impl CharmRuntime {
     ///
     /// A buffer longer than the runtime was made for is processed in several blocks.
     pub fn process_interleaved_in_place(&mut self, interleaved: &mut [f32]) {
+        self.sync_scene_beat(interleaved.len() / 2);
         // The scratch leaves `self` for the call and comes back: nothing is allocated.
         let mut dry_left = core::mem::take(&mut self.dry_left);
         let mut dry_right = core::mem::take(&mut self.dry_right);
@@ -500,11 +541,13 @@ impl CharmRuntime {
     }
 
     fn advance_clock(&mut self, frames: usize) {
-        // What is left over after whole ticks waits for the next block, or the beat would run slow.
-        let per_tick = u64::from(self.sample_rate_hz) * 60_000;
-        let due = self.tick_remainder + frames as u64 * 960 * u64::from(self.milli_bpm);
-        self.position_tick = self.position_tick.saturating_add(due / per_tick);
-        self.tick_remainder = due % per_tick;
+        if !self.standing_still {
+            // What is left over after whole ticks waits for the next block, or the beat would run slow.
+            let per_tick = u64::from(self.sample_rate_hz) * 60_000;
+            let due = self.tick_remainder + frames as u64 * 960 * u64::from(self.milli_bpm);
+            self.position_tick = self.position_tick.saturating_add(due / per_tick);
+            self.tick_remainder = due % per_tick;
+        }
         self.frames_since += frames as u64;
         self.block_counter = self.block_counter.saturating_add(1);
     }
@@ -945,9 +988,10 @@ fn approach(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
-/// Fixture 1: additive beat overlay that respects [`CharmQualityTier`].
+/// Fixture 1: additive beat overlay locked to the active scene's rational beat grid.
 pub struct BeatrifyCharm {
-    phase: u32,
+    sub_tick_remainder: u64,
+    standing_still: bool,
     tier: CharmQualityTier,
 }
 
@@ -961,9 +1005,15 @@ impl BeatrifyCharm {
     /// Creates a new beat-overlay fixture.
     pub const fn new() -> Self {
         Self {
-            phase: 0,
+            sub_tick_remainder: 0,
+            standing_still: false,
             tier: CharmQualityTier::Full,
         }
+    }
+
+    pub(crate) fn set_sub_tick(&mut self, sub_tick_remainder: u64, standing_still: bool) {
+        self.sub_tick_remainder = sub_tick_remainder;
+        self.standing_still = standing_still;
     }
 }
 
@@ -980,18 +1030,22 @@ impl HostedCharm for BeatrifyCharm {
         overlay_left: &mut [f32],
         overlay_right: &mut [f32],
     ) {
-        if self.tier >= CharmQualityTier::ShedOverlays {
+        if self.tier >= CharmQualityTier::ShedOverlays || self.standing_still {
             return;
         }
-        let samples_per_beat =
-            ((frame.sample_rate_hz as u64 * 60_000) / frame.milli_bpm.max(1) as u64).max(1) as u32;
+        let per_tick = u64::from(frame.sample_rate_hz.max(1)) * 60_000;
+        let per_beat = 960 * per_tick;
+        let step = 960 * u64::from(frame.milli_bpm.max(1));
+        let base_sub =
+            (frame.position_tick % 960) * per_tick + (self.sub_tick_remainder % per_tick);
         let amp = if self.tier == CharmQualityTier::Reduced {
             0.12
         } else {
             0.2
         };
         for i in 0..overlay_left.len() {
-            let pos = self.phase % samples_per_beat;
+            let beat_sub = (base_sub + (i as u64).saturating_mul(step)) % per_beat;
+            let pos = beat_sub / step;
             let click = if pos < 256 {
                 amp * (1.0 - pos as f32 / 256.0)
             } else {
@@ -999,13 +1053,14 @@ impl HostedCharm for BeatrifyCharm {
             };
             overlay_left[i] = click;
             overlay_right[i] = click;
-            self.phase = self.phase.wrapping_add(1);
         }
     }
 }
 
-/// Fixture 2: pre-staged spoken/voice overlay that ducks song midrange when vocals occupy the window.
+/// Fixture 2: pre-staged spoken/voice overlay locked to the active bar/beat grid that ducks song midrange when vocals are absent.
 pub struct PreStagedVoiceOverlayCharm {
+    sub_tick_remainder: u64,
+    standing_still: bool,
     tier: CharmQualityTier,
 }
 
@@ -1019,8 +1074,15 @@ impl PreStagedVoiceOverlayCharm {
     /// Creates a new voice-overlay fixture.
     pub const fn new() -> Self {
         Self {
+            sub_tick_remainder: 0,
+            standing_still: false,
             tier: CharmQualityTier::Full,
         }
+    }
+
+    pub(crate) fn set_sub_tick(&mut self, sub_tick_remainder: u64, standing_still: bool) {
+        self.sub_tick_remainder = sub_tick_remainder;
+        self.standing_still = standing_still;
     }
 }
 
@@ -1037,15 +1099,28 @@ impl HostedCharm for PreStagedVoiceOverlayCharm {
         overlay_left: &mut [f32],
         overlay_right: &mut [f32],
     ) {
-        if frame.vocal_occupied {
-            // Leave song untouched when vocals already occupy the window.
+        if frame.vocal_occupied || self.standing_still {
+            // Leave song untouched when vocals already occupy the window or playback stands still.
             return;
         }
-        for i in 0..song_left.len() {
+        let per_tick = u64::from(frame.sample_rate_hz.max(1)) * 60_000;
+        let per_beat = 960 * per_tick;
+        let per_bar = 3_840 * per_tick;
+        let step = 960 * u64::from(frame.milli_bpm.max(1));
+        let base_bar_sub =
+            (frame.position_tick % 3_840) * per_tick + (self.sub_tick_remainder % per_tick);
+        let frames = song_left.len().min(song_right.len());
+        for i in 0..frames {
             song_left[i] *= 0.67;
             song_right[i] *= 0.67;
             if self.tier < CharmQualityTier::ShedOverlays {
-                let tone = 0.08 * ((i as f32 * 0.04).sin());
+                let bar_sub = (base_bar_sub + (i as u64).saturating_mul(step)) % per_bar;
+                let beat_sub = bar_sub % per_beat;
+                let carrier_angle =
+                    core::f64::consts::TAU * 110.0 * (beat_sub as f64 / per_beat as f64);
+                let phrase_env =
+                    0.35 + 0.65 * (core::f64::consts::PI * (bar_sub as f64 / per_bar as f64)).sin();
+                let tone = (0.08 * phrase_env * carrier_angle.sin()) as f32;
                 overlay_left[i] = tone;
                 overlay_right[i] = tone;
             }
@@ -1406,5 +1481,107 @@ mod tests {
         clock.output_latency_ns = 200_000_000;
         assert_eq!(tell(Some(clock)), (7_000_000_000, 200_000_000));
         assert_eq!(tell(None), (7_002_000_000, 200_000_000));
+    }
+
+    #[test]
+    fn beatrify_locks_to_scene_downbeat_across_crossfades_tempo_changes_and_mid_song_enable() {
+        let mut runtime = CharmRuntime::new(48_000, 128);
+        // Start in Original Mix passthrough while Scene 1 (120 BPM) plays and crosses 25 x 10 ms (480-frame) joins,
+        // then enters Scene 2 (90 BPM = 32,000 frames/beat) and listener enables Beatrify mid-scene at frame 31,900.
+        let mut clock = PresentationClock::default();
+        clock.sample_rate_hz = 48_000;
+        clock.scene_beat = Some(SceneBeatSync {
+            end_scene_frame: 31_900.0 + 256.0,
+            step: 1.0,
+            milli_bpm: 90_000,
+        });
+        runtime.set_mode(CharmMode::Beatrify);
+        runtime.set_presentation(clock);
+
+        // Render frames [31_900 .. 32_156) of Scene 2 in one 256-frame callback (two 128-frame sub-blocks).
+        // Beat 2 of Scene 2 at 90 BPM is at exact scene frame 32_000 -> index 100 in this buffer!
+        let mut buf = vec![0.0_f32; 256 * 2];
+        // Prime out the 50 ms enable ramp first on earlier frames so wet_mix is > 0 at frame 32_000.
+        let mut warm_clock = clock;
+        warm_clock.scene_beat = Some(SceneBeatSync {
+            end_scene_frame: 31_900.0,
+            step: 1.0,
+            milli_bpm: 90_000,
+        });
+        runtime.set_presentation(warm_clock);
+        let mut warm = vec![0.0_f32; 2_500 * 2];
+        runtime.process_interleaved_in_place(&mut warm);
+
+        runtime.set_presentation(clock);
+        runtime.process_interleaved_in_place(&mut buf);
+
+        for f in 0..100 {
+            assert_eq!(
+                buf[f * 2],
+                0.0,
+                "no click before exact scene beat frame 32_000 (f={f})"
+            );
+        }
+        assert!(
+            (buf[100 * 2] - 0.2).abs() < 1e-6,
+            "beat click starts on exact scene beat frame 32_000, got {}",
+            buf[100 * 2]
+        );
+        assert!(buf[101 * 2] > 0.19 && buf[101 * 2] < buf[100 * 2]);
+    }
+
+    #[test]
+    fn voice_overlay_matches_across_block_sizes_without_boundary_clicks() {
+        let wet = |frames: usize| {
+            let mut runtime = CharmRuntime::new(48_000, frames);
+            runtime.set_mode(CharmMode::VoiceOverlay);
+            let mut sound = vec![0.25_f32; 48_000 * 2];
+            for block in sound.chunks_mut(frames * 2) {
+                runtime.process_interleaved_in_place(block);
+            }
+            sound
+        };
+        let long = wet(1_024);
+        let short = wet(128);
+        assert_eq!(long.len(), short.len());
+        for (idx, (&a, &b)) in long.iter().zip(short.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "VoiceOverlay block-size mismatch at sample {idx}: {a} vs {b}"
+            );
+        }
+        // Verify smooth continuity across every 128-frame boundary after the 50 ms ramp settles.
+        for frame in 2_500..48_000 {
+            let delta = (short[frame * 2] - short[(frame - 1) * 2]).abs();
+            assert!(
+                delta < 0.025,
+                "unexpected discontinuity {delta} at frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn beatrify_stands_still_when_arriving_song_waits_in_silence() {
+        let mut runtime = CharmRuntime::new(48_000, 128);
+        runtime.set_mode(CharmMode::Beatrify);
+        let mut warm = vec![0.0_f32; 2_500 * 2];
+        runtime.process_interleaved_in_place(&mut warm);
+
+        let mut clock = PresentationClock::default();
+        clock.sample_rate_hz = 48_000;
+        clock.scene_beat = Some(SceneBeatSync {
+            end_scene_frame: 24_000.0,
+            step: 0.0,
+            milli_bpm: 120_000,
+        });
+        runtime.set_presentation(clock);
+        let tick_before = runtime.position_tick;
+        let mut silent = vec![0.0_f32; 512 * 2];
+        runtime.process_interleaved_in_place(&mut silent);
+        assert!(
+            silent.iter().all(|&s| s == 0.0),
+            "no metronome clicks over network-wait silence"
+        );
+        assert_eq!(runtime.position_tick, tick_before);
     }
 }
