@@ -506,6 +506,8 @@ struct Arrival {
     /// A prepared passage plays again now because the next scene is not there, and how often one has.
     repeats: AtomicBool,
     repeated: AtomicU64,
+    /// Frames in which the song did not go on: silence and such repeats.
+    stood: AtomicU64,
     loaded: AtomicU64,
 }
 
@@ -604,6 +606,7 @@ pub fn open_arriving_song<R: ReadAt>(
         waited: AtomicU64::new(0),
         repeats: AtomicBool::new(false),
         repeated: AtomicU64::new(0),
+        stood: AtomicU64::new(0),
         loaded: AtomicU64::new(0),
     });
     let mut plan = Vec::new();
@@ -696,6 +699,11 @@ impl ArrivingSong {
     /// Whether a passage plays again now because what follows is not there yet.
     pub fn repeats(&self) -> bool {
         self.arrival.repeats.load(Ordering::Relaxed)
+    }
+
+    /// Frames in which the song did not go on so far: those of [`Self::waited`], and passages that played again.
+    pub fn stood(&self) -> u64 {
+        self.arrival.stood.load(Ordering::Relaxed)
     }
 
     /// How many times a passage has played again for that reason.
@@ -965,6 +973,7 @@ impl SongPlayer {
         };
         let count = frames.len().min(end - from).min(left.len());
         copy(&frames[..count], left, right);
+        arrival.stood.fetch_add(count as u64, Ordering::Relaxed);
         self.again = Some(from + count);
         count
     }
@@ -1127,6 +1136,7 @@ impl SongPlayer {
                         let Some(frames) = ready else {
                             // The song stands still: the rest of the call is silence, and nothing below moves.
                             arrival.waited.fetch_add(room, Ordering::Relaxed);
+                            arrival.stood.fetch_add(room, Ordering::Relaxed);
                             self.waiting = true;
                             self.run = 0;
                             left[done..].fill(0.0);

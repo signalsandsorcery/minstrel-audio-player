@@ -289,6 +289,7 @@ fn the_prepared_passage_plays_again_until_what_follows_is_here() {
             "{frames} {asks}"
         );
         assert_eq!((song.waited(), song.repeats()), (0, false));
+        assert_eq!(song.stood(), song.repeated() * (end - start) as u64);
         assert_eq!(song.repeated(), if asks { 1 } else { 2 });
     }
 }
