@@ -313,3 +313,25 @@ fn runepact_v1_open_sasplay_opens_renders_and_switches_scenes() {
     assert_eq!(code, QUEUED);
     assert_eq!(pending_theme(), t1 as u32);
 }
+
+#[test]
+fn the_page_reads_what_is_heard_one_latency_behind() {
+    let read = || {
+        let clock = STATE.with_borrow(|s| s.as_ref().map(|st| st.clock));
+        clock.expect("started")
+    };
+    assert!(presentation_ptr().is_null());
+    assert!(start(48_000));
+    set_output_latency_frames(300);
+    for _ in 0..10 {
+        process(128);
+    }
+    assert!(!presentation_ptr().is_null());
+    let clock = read();
+    assert_eq!(
+        clock[..6],
+        [48_000.0, 1280.0, 300.0, 6_250_000.0, 1.0, 852.0]
+    );
+    assert_eq!(clock[6..9], [852.0, 1.0, 17_750_000.0]);
+    assert!(clock[9] > 0.0);
+}

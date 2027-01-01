@@ -95,6 +95,8 @@ fn run(name: &str, seconds: usize, frames: usize, script: Script) {
         position_tick: 0,
         milli_bpm: 120_000,
         vocal_occupied: false,
+        presentation_time_ns: 0,
+        output_latency_ns: 0,
     };
 
     let allocations = allocation_count();
@@ -174,6 +176,8 @@ fn back_to_back(frames: usize) {
         position_tick: 0,
         milli_bpm: 120_000,
         vocal_occupied: false,
+        presentation_time_ns: 0,
+        output_latency_ns: 0,
     };
     println!("\n== back to back, blocks of {frames}, 200 callbacks a sample");
     for (name, load) in [

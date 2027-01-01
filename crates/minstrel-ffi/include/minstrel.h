@@ -87,6 +87,20 @@ typedef struct MinstrelSnapshot {
     float    rms_meter;
 } MinstrelSnapshot;
 
+/* What is heard, one output latency behind what was rendered; read via `minstrel_get_presentation`. */
+typedef struct MinstrelPresentation {
+    uint64_t rendered_frames;      /* silence while paused included */
+    uint64_t audible_frame;        /* never goes back */
+    uint64_t audible_song_frame;   /* in the unit of minstrel_request_seek */
+    uint64_t presentation_time_ns; /* audible_frame as nanoseconds of audio */
+    uint64_t output_latency_ns;
+    uint64_t host_ns;              /* when the latest render call began */
+    uint32_t output_latency_frames;
+    uint32_t sample_rate_hz;       /* 0 before the first render call */
+    uint32_t audible_scene;        /* UINT32_MAX if none */
+    uint32_t latency_known;        /* 1 once minstrel_set_output_latency_frames was called */
+} MinstrelPresentation;
+
 uint32_t minstrel_abi_version(void);
 
 MinstrelPlayer* minstrel_create(uint32_t sample_rate, uint32_t max_block_frames);
@@ -146,6 +160,10 @@ int32_t minstrel_request_seek(MinstrelPlayer* player, uint64_t target_frame);
 
 uint32_t minstrel_stem_count(const MinstrelPlayer* player);
 int32_t  minstrel_get_snapshot(const MinstrelPlayer* player, MinstrelSnapshot* out_snapshot);
+
+/* Audio-visual sync: lyrics, lights and video belong with what is heard */
+int32_t minstrel_set_output_latency_frames(MinstrelPlayer* player, uint32_t frames);
+int32_t minstrel_get_presentation(const MinstrelPlayer* player, MinstrelPresentation* out_presentation);
 
 /* Save-game checkpoints & deterministic synchronous seek */
 int32_t minstrel_seek_frame_sync(MinstrelPlayer* player, uint64_t target_frame);

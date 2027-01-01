@@ -9,6 +9,7 @@
 
 pub mod android_play;
 pub mod charm_host;
+pub mod presentation;
 pub mod song;
 
 /// The example of the repository's README is a test.
@@ -21,13 +22,14 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use aethergate::{Granted, Io, Process};
+use aethergate::{Granted, Io, IoTime, LatencyReport, Process};
 use cantrips::biquad::{Biquad, BiquadConfig};
 use cantrips::delay::{DelayConfig, StereoDelay};
 use cantrips::gain::{Gain, GainConfig};
 use cantrips::limiter::{Limiter, LimiterConfig};
 use cantrips::meter::peak_and_mean_square;
 use orrery_time::{Grid, MAX_TICKS, MeterChange, PPQ, TempoChange, TempoMap};
+use presentation::{AudioClock, Place, PresentationClock, Published};
 use procession::{Body as ProcessionBody, LaneId, Player as ProcessionPlayer, RegionId, SourcePos};
 use runepact::{SasplayManifest, SyncMode, TransitionKindSpec};
 use scriptorium_codec::decode_any_bytes;
@@ -473,6 +475,20 @@ impl StreamResampler {
         self.buf_len = 0;
     }
 
+    /// How many source frames `player` is ahead of the next output frame.
+    fn ahead(&self, player: &song::SongPlayer) -> f64 {
+        if !self.primed {
+            return 0.0;
+        }
+        // Silence of a song that waits is no frame of it.
+        let unread = if player.waits() {
+            0
+        } else {
+            self.buf_len - self.buf_pos
+        };
+        unread as f64 + 3.0 - self.frac
+    }
+
     #[inline]
     fn pull_one(
         &mut self,
@@ -604,6 +620,10 @@ pub struct MinstrelControls {
     pending_change: AtomicU32,
     /// Whether a Stay holds the next pass end.
     stay_held: AtomicBool,
+    /// The output latency the host gave, in frames (`u32::MAX` = none).
+    output_latency: AtomicU32,
+    /// What is heard, as of the last audio callback.
+    presentation: Published,
     /// Live peak/RMS meters.
     pub meters: MeterSnapshot,
 }
@@ -633,6 +653,8 @@ impl Default for MinstrelControls {
             current_theme: AtomicU32::new(u32::MAX),
             pending_change: AtomicU32::new(u32::MAX),
             stay_held: AtomicBool::new(false),
+            output_latency: AtomicU32::new(u32::MAX),
+            presentation: Published::default(),
             meters: MeterSnapshot::default(),
         }
     }
@@ -841,6 +863,21 @@ impl MinstrelControls {
             }
             std::hint::spin_loop();
         }
+    }
+
+    /// What is heard now: the frame, its scene and its place in the song, one output latency behind what was rendered.
+    ///
+    /// All of one audio callback. Safe from any thread, and never blocks the audio thread.
+    pub fn presentation(&self) -> PresentationClock {
+        self.presentation.load()
+    }
+
+    /// Says how long after its callback a frame is heard, in frames of the device's rate, where the device does not
+    /// say it: in a browser, `AudioContext.outputLatency` times the sample rate. A device's own report goes before it.
+    /// `None` takes it back.
+    pub fn set_output_latency_frames(&self, frames: Option<u32>) {
+        let word = frames.map_or(u32::MAX, |frames| frames.min(u32::MAX - 1));
+        self.output_latency.store(word, Ordering::Relaxed);
     }
 
     /// The latest answer to a Stay or a withdrawal. One value of [`MinstrelControls::snapshot`].
@@ -1117,6 +1154,24 @@ pub struct MasterFxConfig {
     pub delay: Option<DelayConfig>,
 }
 
+/// The theme that the director entered with `actions`, if it is another than `before`, and the frame: where its first
+/// sound begins, or `start` if that was before.
+fn entered(
+    director: &Director,
+    before: ThemeId,
+    actions: &[DirectorAction],
+    start: u64,
+) -> Option<(u64, ThemeId)> {
+    let now = director.snapshot().current_theme;
+    let first = actions.iter().find_map(|action| match *action {
+        DirectorAction::StartSegment {
+            segment, at_frame, ..
+        } if segment != SegmentRef::Theme(before) => Some(at_frame),
+        _ => None,
+    });
+    (now != before).then(|| (first.unwrap_or(start).max(start), now))
+}
+
 /// Audio-thread `aethergate::Process` for Minstrel.
 pub struct MinstrelProcess {
     mode: EngineMode,
@@ -1140,6 +1195,46 @@ pub struct MinstrelProcess {
     current_duck_lin: f32,
     rtpc_stem_gains: [f32; MAX_STEMS],
     last_seek_seq: u32,
+    clock: AudioClock,
+    /// The device's latency, as its grant reports it.
+    device_latency: LatencyReport,
+    /// The theme that was entered and the frame, until that frame is rendered (interactive mode).
+    entered: Option<(u64, ThemeId)>,
+}
+
+/// The host's monotonic clock now, where there is one; in a browser the host gives the time.
+#[cfg(not(target_arch = "wasm32"))]
+fn host_now(_given: u64) -> u64 {
+    runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn host_now(given: u64) -> u64 {
+    given
+}
+
+/// How long after the callback that begins at `now_ns` its first frame is heard, in frames: from the time the device
+/// gives for that frame, else from its report, else from the host. `None` if nobody says.
+fn output_latency(
+    now_ns: u64,
+    device_ns: Option<u64>,
+    device: &LatencyReport,
+    host: Option<u32>,
+    rate: u32,
+) -> Option<u32> {
+    let queued = device_ns.map(|ns| {
+        let frames = u128::from(ns.saturating_sub(now_ns)) * u128::from(rate) + 500_000_000;
+        u32::try_from(frames / 1_000_000_000).unwrap_or(u32::MAX)
+    });
+    let queued = queued.or(device.output_queue_frames).or_else(|| {
+        device.output_device_frames?;
+        let safety = device.output_safety_frames.unwrap_or(0);
+        Some(device.buffer_frames.unwrap_or(0).saturating_add(safety))
+    });
+    // The way from the device to the speaker is a term of its own. A backend whose device time has it in leaves it out.
+    queued
+        .map(|frames| frames.saturating_add(device.output_device_frames.unwrap_or(0)))
+        .or(host)
 }
 
 impl MinstrelProcess {
@@ -1179,6 +1274,9 @@ impl MinstrelProcess {
             current_duck_lin: duck_lin,
             rtpc_stem_gains: [1.0; MAX_STEMS],
             last_seek_seq,
+            clock: AudioClock::new(host_rate),
+            device_latency: LatencyReport::default(),
+            entered: None,
         }
     }
 
@@ -1511,11 +1609,12 @@ fn mix_theme_stems(rate: u32, stems: &[Arc<AudioClip>]) -> Result<Arc<AudioClip>
 impl Process for MinstrelProcess {
     fn prepare(&mut self, granted: &Granted) {
         let max_frames = (granted.max_frames_per_call as usize).max(128);
+        self.device_latency = granted.latency;
         self.configure_rate_and_capacity(granted.rate, max_frames);
     }
 
     fn process(&mut self, io: &mut Io<'_>) {
-        self.render_interleaved(io.frames, io.channels, io.output);
+        self.render_timed(io.frames, io.channels, io.output, io.time);
     }
 }
 
@@ -1529,6 +1628,7 @@ impl MinstrelProcess {
 
     fn configure_rate_and_capacity(&mut self, sample_rate: u32, max_frames: usize) {
         self.host_rate = sample_rate.max(1);
+        self.clock.set_rate(self.host_rate);
         let biquad_rate = f64::from(self.host_rate.max(1_000));
         let fx_rate = self.host_rate.clamp(8_000, 192_000);
         self.eq_l = self
@@ -1565,9 +1665,168 @@ impl MinstrelProcess {
         }
     }
 
+    /// Takes over the count of `before`, which this process follows on the same stream, so that
+    /// [`MinstrelControls::presentation`] runs on, and the latency that the host gave.
+    pub fn continue_clock(&mut self, before: &Self) {
+        let latency = before.controls.output_latency.load(Ordering::Relaxed);
+        self.controls
+            .output_latency
+            .store(latency, Ordering::Relaxed);
+        self.device_latency = before.device_latency;
+        self.clock = before.clock.clone();
+        self.clock.scene = None;
+        self.clock.set_rate(self.host_rate);
+        self.controls.presentation.store(&self.clock.now());
+    }
+
+    /// Counts the frames of [`MinstrelControls::presentation`] from 0 again, after blocks that no device played.
+    pub fn restart_clock(&mut self) {
+        self.clock = AudioClock::new(self.host_rate);
+        self.controls.presentation.store(&self.clock.now());
+    }
+
+    fn begin_callback(&mut self, time: IoTime) {
+        let now = host_now(time.host_ns);
+        let host = self.controls.output_latency.load(Ordering::Relaxed);
+        let host = (host != u32::MAX).then_some(host);
+        let latency = output_latency(
+            now,
+            time.device_ns,
+            &self.device_latency,
+            host,
+            self.host_rate,
+        );
+        self.clock.begin(now, latency);
+    }
+
+    /// Where the next frame lies in the song, how the song moves, and the scene that is rendered next.
+    fn place(&self) -> (Place, Option<ThemeId>) {
+        let host_rate = f64::from(self.host_rate);
+        let speed = self.current_playback_rate;
+        let source_rate = |rate: u32| {
+            if rate == 0 {
+                host_rate
+            } else {
+                f64::from(rate)
+            }
+        };
+        let plain = |at: f64, step: f64| Place {
+            at,
+            step,
+            end: None,
+            repeats: false,
+        };
+        match &self.mode {
+            EngineMode::Linear {
+                clip,
+                looping,
+                frac_cursor,
+                ..
+            } => {
+                let place = Place {
+                    at: *frac_cursor,
+                    step: source_rate(clip.sample_rate) / host_rate * speed,
+                    end: Some(clip.frames as f64),
+                    repeats: *looping,
+                };
+                (place, None)
+            }
+            // Its cursor counts the device's frames, whatever the rates of the stems.
+            EngineMode::MultiStem {
+                stems,
+                looping,
+                frac_cursor,
+                ..
+            } => {
+                let end = stems
+                    .iter()
+                    .map(|s| s.clip.frames as f64 * (host_rate / source_rate(s.clip.sample_rate)))
+                    .fold(0.0, f64::max);
+                let place = Place {
+                    at: *frac_cursor,
+                    step: speed,
+                    end: Some(end),
+                    repeats: *looping,
+                };
+                (place, None)
+            }
+            EngineMode::Interactive {
+                director,
+                frame_cursor,
+                ..
+            } => (
+                plain(*frame_cursor as f64, speed),
+                Some(director.snapshot().current_theme),
+            ),
+            EngineMode::Arrangement { frame_cursor, .. } => {
+                (plain(*frame_cursor as f64, 1.0), None)
+            }
+            EngineMode::Song(player) => {
+                let step = f64::from(song::RATE) / host_rate * speed;
+                let place = Place {
+                    at: (player.frame() as f64 - self.song_resampler.ahead(player)).max(0.0),
+                    step,
+                    end: player.end().map(|end| end as f64),
+                    repeats: false,
+                };
+                (place, Some(player.theme()))
+            }
+        }
+    }
+
+    /// Tells the clock what the `frames` frames after `before` were. `moved`: the song was not paused.
+    fn count(&mut self, before: (Place, Option<ThemeId>), frames: usize, moved: bool) {
+        let start = self.clock.rendered();
+        self.clock.rendered_more(frames);
+        let (place, theme) = before;
+        let scene = self.clock.scene.unwrap_or(theme);
+        let still = |place: Place| Place { step: 0.0, ..place };
+        if !moved {
+            self.clock.note(start, still(place), scene);
+            return;
+        }
+        // The song's frame `at` is this far into the block.
+        let offset = |at: f64| ((at - place.at) / place.step - 1e-6).ceil().max(0.0) as u64;
+        let after = self.place().0;
+        let end = after.end;
+        let waits = matches!(&self.mode, EngineMode::Song(player) if player.waits());
+        let went = if waits {
+            offset(after.at).min(frames as u64)
+        } else {
+            frames as u64
+        };
+        if went > 0 {
+            self.clock.note(start, Place { end, ..place }, scene);
+        }
+        let clock = &mut self.clock;
+        let mut enter = |at: u64, theme: ThemeId| {
+            let from = offset(at as f64);
+            // The resampler reads a little ahead: what it has not played yet is for the next block.
+            let now = from < frames as u64;
+            if now {
+                let place = Place {
+                    end,
+                    ..place.after(from)
+                };
+                clock.note(start + from, place, Some(theme));
+            }
+            now
+        };
+        self.entered = self.entered.filter(|&(at, theme)| !enter(at, theme));
+        if let EngineMode::Song(player) = &mut self.mode {
+            player.entered(enter);
+        }
+        if waits && went < frames as u64 {
+            let scene = self.clock.scene.unwrap_or(theme);
+            self.clock.note(start + went, still(after), scene);
+        }
+    }
+
     /// Deterministically seeks playback to `target_frame` (in source/timeline frames).
     pub fn seek_frame(&mut self, target_frame: u64) {
         self.song_resampler.reset();
+        self.clock.scene = None;
+        self.entered = None;
         match &mut self.mode {
             EngineMode::Linear {
                 clip,
@@ -1743,6 +2002,8 @@ impl MinstrelProcess {
         let mode_tag = bytes[cur];
         cur += 1;
         let rem = &bytes[cur..];
+        self.clock.scene = None;
+        self.entered = None;
 
         match (&mut self.mode, mode_tag) {
             (
@@ -1948,10 +2209,25 @@ impl MinstrelProcess {
             let clear_n = bus.len().min(frames.saturating_mul(2));
             bus[..clear_n].fill(0.0);
         }
-        if self.update_block_envelopes() {
+        let start = self.clock.rendered();
+        self.begin_callback(IoTime::default());
+        let silent = self.update_block_envelopes();
+        let before = self.place();
+        let moved = if silent {
             self.controls.meters.store(0.0, 0.0);
-            return;
+            false
+        } else {
+            self.render_buses(frames, stem_buses)
+        };
+        // A mode of one bus is rendered as stereo, which has counted already.
+        if self.clock.rendered() == start {
+            self.count(before, frames, moved);
+            self.controls.presentation.store(&self.clock.now());
         }
+    }
+
+    /// Whether the song moved: it does not while it is paused.
+    fn render_buses(&mut self, frames: usize, stem_buses: &mut [&mut [f32]]) -> bool {
         let paused = self.controls.paused.load(Ordering::Relaxed);
         let ramp_step = 1.0 / ((self.host_rate / 200).max(32) as f32);
         if paused {
@@ -1978,7 +2254,7 @@ impl MinstrelProcess {
                 self.last_stem_r = [0.0; MAX_STEMS];
             }
             self.controls.meters.store(peak, peak * 0.5);
-            return;
+            return false;
         }
         let host_rate = self.host_rate.max(1);
         let rate_mult = self.current_playback_rate;
@@ -2079,7 +2355,9 @@ impl MinstrelProcess {
                 let advance_frames = ((frames as f64 * rate_mult).round() as u64).max(1);
                 let block_end = *frame_cursor + advance_frames;
                 actions.clear();
+                let theme = director.snapshot().current_theme;
                 director.advance_to(block_end, actions);
+                self.entered = entered(director, theme, actions, *frame_cursor).or(self.entered);
                 for act in actions.drain(..) {
                     match act {
                         DirectorAction::StartSegment {
@@ -2241,23 +2519,32 @@ impl MinstrelProcess {
                 self.last_stem_r[s_idx] = bus[last_base + 1];
             }
         }
+        true
     }
 
     /// Renders `frames` of interleaved audio (`channels` per frame) into `output` with zero heap allocations,
     /// automatically slicing blocks larger than internal scratch capacity.
     pub fn render_interleaved(&mut self, frames: usize, channels: usize, output: &mut [f32]) {
+        self.render_timed(frames, channels, output, IoTime::default());
+    }
+
+    fn render_timed(&mut self, frames: usize, channels: usize, output: &mut [f32], time: IoTime) {
         if frames == 0 {
             return;
         }
-        if self.update_block_envelopes() {
-            output.fill(0.0);
-            self.controls.meters.store(0.0, 0.0);
-            return;
-        }
+        self.begin_callback(time);
+        self.render_callback(frames, channels, output);
+        self.controls.presentation.store(&self.clock.now());
+    }
 
-        let needed = frames.saturating_mul(channels);
-        if channels > 0 && output.len() < needed {
+    fn render_callback(&mut self, frames: usize, channels: usize, output: &mut [f32]) {
+        let silent = self.update_block_envelopes();
+        if silent {
+            self.controls.meters.store(0.0, 0.0);
+        }
+        if silent || (channels > 0 && output.len() < frames.saturating_mul(channels)) {
             output.fill(0.0);
+            self.count(self.place(), frames, false);
             return;
         }
 
@@ -2270,12 +2557,15 @@ impl MinstrelProcess {
             } else {
                 &mut output[offset * channels..(offset + chunk) * channels]
             };
-            self.process_chunk(chunk, channels, out_slice);
+            let before = self.place();
+            let moved = self.process_chunk(chunk, channels, out_slice);
+            self.count(before, chunk, moved);
             offset += chunk;
         }
     }
 
-    fn process_chunk(&mut self, frames: usize, channels: usize, out_slice: &mut [f32]) {
+    /// Whether the song moved: it does not while it is paused.
+    fn process_chunk(&mut self, frames: usize, channels: usize, out_slice: &mut [f32]) -> bool {
         let host_rate = self.host_rate.max(1);
         let rate_mult = self.current_playback_rate;
         let unity_rate = (rate_mult - 1.0).abs() < 1e-6;
@@ -2324,7 +2614,7 @@ impl MinstrelProcess {
                     }
                 }
             }
-            return;
+            return false;
         }
 
         let mut stem_gains = [0.0f32; MAX_STEMS];
@@ -2523,7 +2813,9 @@ impl MinstrelProcess {
                     ((frames as f64 * rate_mult).round() as u64).max(1)
                 };
                 let block_end = *frame_cursor + advance_frames;
+                let theme = director.snapshot().current_theme;
                 director.advance_to(block_end, actions);
+                self.entered = entered(director, theme, actions, *frame_cursor).or(self.entered);
 
                 for act in actions.drain(..) {
                     match act {
@@ -2872,6 +3164,7 @@ impl MinstrelProcess {
                 }
             }
         }
+        true
     }
 }
 
@@ -2883,6 +3176,38 @@ mod tests {
     use wayfinder::{BridgeSpec, SyncRule, ThemeSpec, TransitionEdge, TransitionKind};
 
     use super::*;
+
+    #[test]
+    fn no_part_of_the_latency_counts_twice() {
+        let report = |queue, device, safety, buffer| {
+            let mut report = LatencyReport::default();
+            report.output_queue_frames = queue;
+            report.output_device_frames = device;
+            report.output_safety_frames = safety;
+            report.buffer_frames = buffer;
+            report
+        };
+        let none = report(None, None, None, None);
+        let latency = |device_ns, report: &LatencyReport, host| {
+            output_latency(1_000_000, device_ns, report, host, 48_000)
+        };
+        let in_ten_ms = Some(11_000_000);
+        // A device time at the speaker: the backend leaves the device's own latency out of the report.
+        assert_eq!(latency(in_ten_ms, &none, Some(7)), Some(480));
+        // A device time before it: the report has the rest.
+        let rest = report(None, Some(100), Some(20), Some(256));
+        assert_eq!(latency(in_ten_ms, &rest, Some(7)), Some(580));
+        // No device time: what was measured, or else the period and the safety offset.
+        let measured = report(Some(500), Some(100), Some(20), Some(256));
+        assert_eq!(latency(None, &measured, Some(7)), Some(600));
+        assert_eq!(latency(None, &rest, Some(7)), Some(376));
+        // A period alone says nothing of the device: the host knows better, or nobody does.
+        let period = report(None, None, None, Some(256));
+        assert_eq!(latency(None, &period, Some(7)), Some(7));
+        assert_eq!(latency(None, &period, None), None);
+        // A device time in the past is now.
+        assert_eq!(latency(Some(0), &none, None), Some(0));
+    }
 
     #[test]
     fn simple_qoa_playback_and_web_runner_quantum() {

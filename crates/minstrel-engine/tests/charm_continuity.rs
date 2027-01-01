@@ -86,6 +86,8 @@ impl Rig {
             position_tick: 0,
             milli_bpm: 120_000,
             vocal_occupied: false,
+            presentation_time_ns: 0,
+            output_latency_ns: 0,
         };
         self.host.process_block(
             charm,
@@ -208,6 +210,8 @@ fn a_hot_device_reduces_the_charm_until_it_has_cooled_down() {
         position_tick: 0,
         milli_bpm: 120_000,
         vocal_occupied: false,
+        presentation_time_ns: 0,
+        output_latency_ns: 0,
     };
     let (dry, mut l, mut r) = (vec![0.1; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]);
     let mut seconds = |host: &mut CharmHost, count: usize, hot: ThermalPressure| {

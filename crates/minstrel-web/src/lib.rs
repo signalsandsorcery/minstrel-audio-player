@@ -27,6 +27,8 @@ struct WebState {
     charm: CharmRuntime,
     charm_out: [[f32; MAX_FRAMES]; 2],
     charm_active_out: bool,
+    /// What [`presentation_ptr`] points to.
+    clock: [f64; 10],
 }
 
 thread_local!(static STATE: RefCell<Option<WebState>> = const { RefCell::new(None) });
@@ -148,6 +150,7 @@ pub extern "C" fn start(sample_rate: u32) -> bool {
         charm: CharmRuntime::new(rate, MAX_FRAMES),
         charm_out: [[0.0; MAX_FRAMES]; 2],
         charm_active_out: false,
+        clock: [0.0; 10],
     }));
     true
 }
@@ -235,6 +238,7 @@ pub unsafe extern "C" fn start_sasplay_at_rate(
         charm: CharmRuntime::new(host_rate, MAX_FRAMES),
         charm_out: [[0.0; MAX_FRAMES]; 2],
         charm_active_out: false,
+        clock: [0.0; 10],
     }));
     count as i32
 }
@@ -279,6 +283,7 @@ pub extern "C" fn process(frames: usize) {
         if let Some(st) = s {
             let n = frames.min(MAX_FRAMES);
             st.runner.render_quantum(n);
+            st.charm.set_presentation(st.controls.presentation());
             if st.charm.is_passthrough() {
                 st.charm_active_out = false;
             } else if let (Some(dry_l), Some(dry_r)) = (
@@ -454,6 +459,44 @@ pub extern "C" fn set_charm_original_mix(bypass: bool) {
             st.charm.set_original_mix_bypass(bypass);
         }
     });
+}
+
+/// Says how many frames after it is rendered a sample is heard: `AudioContext.outputLatency` and `baseLatency` together,
+/// times the sample rate. Say it again when it changes, and after every start.
+#[unsafe(no_mangle)]
+pub extern "C" fn set_output_latency_frames(frames: u32) {
+    STATE.with_borrow(|s| {
+        if let Some(st) = s {
+            st.controls.set_output_latency_frames(Some(frames));
+        }
+    });
+}
+
+/// What is heard now, one output latency behind what was rendered, as 10 doubles: the sample rate, frames rendered, the
+/// latency in frames and in nanoseconds, whether it is known (1 or 0), the audible frame, where in the song that is,
+/// its scene (-1 if none), its time in nanoseconds of audio, and when the call began, in nanoseconds of rendered audio.
+/// The values hold until the next call. Null before start.
+#[unsafe(no_mangle)]
+pub extern "C" fn presentation_ptr() -> *const f64 {
+    STATE.with_borrow_mut(|s| {
+        let Some(st) = s.as_mut() else {
+            return core::ptr::null();
+        };
+        let clock = st.controls.presentation();
+        st.clock = [
+            f64::from(clock.sample_rate_hz),
+            clock.rendered_frames as f64,
+            f64::from(clock.output_latency_frames),
+            clock.output_latency_ns as f64,
+            f64::from(u8::from(clock.latency_known)),
+            clock.audible_frame as f64,
+            clock.audible_song_frame as f64,
+            clock.audible_scene.map_or(-1.0, |scene| f64::from(scene.0)),
+            clock.presentation_time_ns as f64,
+            clock.host_ns as f64,
+        ];
+        st.clock.as_ptr()
+    })
 }
 
 /// Current Rune Charm transport badge code (`0` = `ORIGINAL MIX`, `1` = `CHARM ACTIVE`, `2` = `CHARM SHED`).

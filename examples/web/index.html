@@ -125,6 +125,13 @@
             document.getElementById('peak-bar').style.width = `${Math.max(0, Math.min(100, (db + 48) / 48 * 100))}%`;
           }
         };
+        // How late the music is heard. It changes when a headset joins. Safari does not say outputLatency.
+        const sayLatency = () => node.port.postMessage({
+          type: 'latency',
+          seconds: (ctx.baseLatency || 0) + (ctx.outputLatency || 0),
+        });
+        sayLatency();
+        setInterval(sayLatency, 1000);
         if ('mediaSession' in navigator) {
           navigator.mediaSession.metadata = new MediaMetadata({
             title: '3-Theme Interactive QOA Demo',

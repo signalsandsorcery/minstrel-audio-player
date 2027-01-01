@@ -17,6 +17,7 @@ class MinstrelProcessor extends AudioWorkletProcessor {
       else if (data.type === 'gain') this.wasm.set_gain_db(data.db);
       else if (data.type === 'charm') this.wasm.set_charm_mode(data.mode);
       else if (data.type === 'original-mix') this.wasm.set_charm_original_mix(data.on);
+      else if (data.type === 'latency') this.wasm.set_output_latency_frames(Math.round(data.seconds * sampleRate));
       else if (data.type === 'pause') this.wasm.set_paused(data.paused);
     };
   }

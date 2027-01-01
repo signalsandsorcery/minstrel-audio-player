@@ -267,17 +267,14 @@ impl PlayableSong {
         let mut director = JoinDirector::new(graph.clone());
         // The artist's Stay repeats its passage once in a visit.
         director.set_stay_limit(1);
-        let player = SongPlayer {
-            backing: SongBacking::Resident {
+        let player = SongPlayer::new(
+            SongBacking::Resident {
                 song: Arc::clone(&self.song),
                 clips: Arc::clone(&self.clips),
             },
-            scenes: self.places.clone(),
+            self.places.clone(),
             director,
-            actions: Vec::with_capacity(8),
-            sounds: None,
-            frame: 0,
-        };
+        );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
     }
 }
@@ -461,18 +458,15 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
         };
         let mut director = JoinDirector::new(graph);
         director.set_stay_limit(1);
-        let player = SongPlayer {
-            backing: SongBacking::Streaming {
+        let player = SongPlayer::new(
+            SongBacking::Streaming {
                 reader: Box::new(self.reader),
                 join_edges: self.join_edges,
                 scratch: vec![0.0; 1024],
             },
-            scenes: self.places,
+            self.places,
             director,
-            actions: Vec::with_capacity(8),
-            sounds: None,
-            frame: 0,
-        };
+        );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
     }
 }
@@ -680,14 +674,11 @@ impl ArrivingSong {
         self.arrival.scene.store(NONE, Ordering::Relaxed);
         self.arrival.after.store(NONE, Ordering::Relaxed);
         self.arrival.waits.store(false, Ordering::Relaxed);
-        let player = SongPlayer {
-            backing: SongBacking::Arriving(Arc::clone(&self.arrival)),
-            scenes: self.places.clone(),
+        let player = SongPlayer::new(
+            SongBacking::Arriving(Arc::clone(&self.arrival)),
+            self.places.clone(),
             director,
-            actions: Vec::with_capacity(8),
-            sounds: None,
-            frame: 0,
-        };
+        );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
     }
 }
@@ -809,9 +800,66 @@ pub(crate) struct SongPlayer {
     sounds: Option<(SegmentRef, usize)>,
     /// The next frame to render, counted from the start of the song.
     frame: u64,
+    /// The theme that sounds or is being entered.
+    theme: ThemeId,
+    /// Themes entered, and the frames, until [`SongPlayer::entered`] takes them.
+    changes: Vec<(u64, ThemeId)>,
+    /// Whether the song stood still at the end of the last block because it has not arrived.
+    waiting: bool,
 }
 
+/// Changes that can wait to be taken. A block has one or two.
+const CHANGES: usize = 16;
+
 impl SongPlayer {
+    fn new(backing: SongBacking, scenes: Vec<usize>, director: JoinDirector) -> Self {
+        let theme = director.snapshot().current_theme;
+        Self {
+            backing,
+            scenes,
+            director,
+            actions: Vec::with_capacity(8),
+            sounds: None,
+            frame: 0,
+            theme,
+            changes: Vec::with_capacity(CHANGES),
+            waiting: false,
+        }
+    }
+
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    pub(crate) fn theme(&self) -> ThemeId {
+        self.theme
+    }
+
+    pub(crate) fn waits(&self) -> bool {
+        self.waiting
+    }
+
+    pub(crate) fn end(&self) -> Option<u64> {
+        self.director.snapshot().end_frame
+    }
+
+    /// Gives the themes entered since the last call, in order, until `take` says that one is not heard yet.
+    pub(crate) fn entered(&mut self, mut take: impl FnMut(u64, ThemeId) -> bool) {
+        let taken = self
+            .changes
+            .iter()
+            .take_while(|&&(frame, theme)| take(frame, theme))
+            .count();
+        self.changes.drain(..taken);
+    }
+
+    /// After a jump: the theme is a new one, and nothing was entered on the way.
+    fn arrive(&mut self, theme: ThemeId) {
+        self.theme = theme;
+        self.changes.clear();
+        self.waiting = false;
+    }
+
     /// Takes every change due at the frame that is rendered next.
     fn change(&mut self) {
         self.director.advance_to(self.frame, &mut self.actions);
@@ -826,6 +874,13 @@ impl SongPlayer {
                 _ => {}
             }
         }
+        let theme = self.director.snapshot().current_theme;
+        if theme != self.theme {
+            self.theme = theme;
+            if self.changes.len() < CHANGES {
+                self.changes.push((self.frame, theme));
+            }
+        }
     }
 
     pub(crate) fn render(
@@ -834,6 +889,7 @@ impl SongPlayer {
         right: &mut [f32],
         controls: &MinstrelControls,
     ) {
+        self.waiting = false;
         // What happens at this block's first frame is committed; from the next frame on, a request can change it.
         self.change();
         let now = self.frame;
@@ -921,6 +977,7 @@ impl SongPlayer {
                         let Some(frames) = ready else {
                             // The song stands still: the rest of the call is silence, and nothing below moves.
                             arrival.waited.fetch_add(room, Ordering::Relaxed);
+                            self.waiting = true;
                             left[done..].fill(0.0);
                             right[done..].fill(0.0);
                             break;
@@ -974,6 +1031,7 @@ impl SongPlayer {
         }
         self.frame = target_frame;
         let state = self.director.snapshot();
+        self.arrive(state.current_theme);
         let ended = state.end_frame.is_some_and(|end| self.frame >= end);
         controls.finished.store(ended, Ordering::Release);
         controls.publish(
@@ -1027,6 +1085,7 @@ impl SongPlayer {
         }
         self.frame = frame;
         let state = self.director.snapshot();
+        self.arrive(state.current_theme);
         controls.finished.store(
             state.end_frame.is_some_and(|end| self.frame >= end),
             Ordering::Release,
