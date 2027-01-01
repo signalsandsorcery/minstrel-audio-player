@@ -441,12 +441,59 @@ pub extern "C" fn meter_rms() -> f32 {
     STATE.with_borrow(|s| s.as_ref().map_or(0.0, |st| st.controls.meters.rms()))
 }
 
-/// Selects a runtime Rune Charm (`0` = Original Mix, `1` = Beatrify, `2` = Voice Overlay, `3` = Hostile Stall).
+/// Selects a runtime Rune Charm (`0` = Original Mix, `1` = Beatrify, `2` = Voice Overlay,
+/// `3` = Hostile Stall, `4` = Pocket Dub, `5` = Deep Work Focus).
 #[unsafe(no_mangle)]
 pub extern "C" fn set_charm_mode(mode: u32) {
     STATE.with_borrow_mut(|s| {
         if let Some(st) = s {
             st.charm.set_mode(CharmMode::from_code(mode));
+        }
+    });
+}
+
+/// Number of normalized (`0.0..=1.0`) macro dials exposed by the currently selected Rune Charm (`0..=4`).
+#[unsafe(no_mangle)]
+pub extern "C" fn charm_macro_count() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .map_or(0, |st| st.charm.macro_specs().len() as u32)
+    })
+}
+
+/// Current normalized (`0.0..=1.0`) value of macro dial `index` on the active Rune Charm,
+/// or `-1.0` when `index` is out of range or before start.
+#[unsafe(no_mangle)]
+pub extern "C" fn charm_macro_value(index: u32) -> f32 {
+    let Ok(slot) = u8::try_from(index) else {
+        return -1.0;
+    };
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|st| st.charm.macro_param(slot))
+            .unwrap_or(-1.0)
+    })
+}
+
+/// Sets macro dial `index` on the active Rune Charm to `normalized` (`0.0..=1.0`, clamped).
+/// Returns `false` if non-finite, out of range for the active Charm, or before start.
+#[unsafe(no_mangle)]
+pub extern "C" fn set_charm_macro(index: u32, normalized: f32) -> bool {
+    let Ok(slot) = u8::try_from(index) else {
+        return false;
+    };
+    STATE.with_borrow_mut(|s| {
+        s.as_mut()
+            .is_some_and(|st| st.charm.set_macro_param(slot, normalized))
+    })
+}
+
+/// Resets all macro dials on the active Rune Charm to their default positions.
+#[unsafe(no_mangle)]
+pub extern "C" fn reset_charm_macros() {
+    STATE.with_borrow_mut(|s| {
+        if let Some(st) = s {
+            st.charm.reset_macro_params();
         }
     });
 }

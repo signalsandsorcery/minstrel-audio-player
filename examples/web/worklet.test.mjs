@@ -7,12 +7,14 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('./worklet.js', import.meta.url), 'utf8');
 
 function start() {
-  const engine = { mode: 0, bypass: false, shed: false };
+  const engine = { mode: 0, bypass: false, shed: false, macros: {} };
   const sent = [];
   const exports = {
     start: () => true, process() {}, output_ptr: () => 0, meter_peak: () => 0, meter_rms: () => 0,
     stay_report: () => 0, scene_report: () => 0,
     set_charm_mode: mode => { engine.mode = mode; },
+    set_charm_macro: (index, value) => { engine.macros[index] = value; return true; },
+    reset_charm_macros: () => { engine.macros = {}; },
     set_charm_original_mix: on => { engine.bypass = on; },
     charm_badge: () => (engine.mode === 0 || engine.bypass ? 0 : engine.shed ? 2 : 1),
     set_output_latency_frames: frames => { engine.latency = frames; },
@@ -61,4 +63,14 @@ test('a Charm that the engine sets aside by itself is told too', () => {
   assert.deepEqual(block(), [[2, 3]]);
   engine.shed = false;
   assert.deepEqual(block(), [[1, 0]]);
+});
+
+test('macro dial turns and resets reach the Charm runtime without interrupting playback', () => {
+  const { engine, ask } = start();
+  ask({ type: 'charm', mode: 4 });
+  ask({ type: 'charm-macro', index: 0, value: 0.72 });
+  ask({ type: 'charm-macro', index: 2, value: 0.35 });
+  assert.deepEqual(engine.macros, { 0: 0.72, 2: 0.35 });
+  ask({ type: 'reset-charm-macros' });
+  assert.deepEqual(engine.macros, {});
 });

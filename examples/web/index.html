@@ -21,6 +21,11 @@
     button:disabled, select:disabled { opacity: .45; cursor: default; }
     select { background: #262938; color: #eceef4; border: 1px solid #3c4257; padding: .6rem; border-radius: 6px; font: inherit; }
     label { display: flex; justify-content: space-between; font-size: .85rem; color: #b5bbcc; }
+    .macros-panel { background: #1e202c; border: 1px solid #32374a; border-radius: 6px; padding: .75rem; margin: .75rem 0; }
+    .macros-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .5rem; font-size: .82rem; color: #b5bbcc; }
+    .macros-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .65rem .85rem; }
+    .macro-dial input[type="range"] { width: 100%; margin-top: .25rem; accent-color: #6af2c5; }
+    .btn-sm { padding: .3rem .65rem; font-size: .78rem; }
   </style>
 </head>
 <body>
@@ -50,6 +55,13 @@
     </select>
     <button id="break" aria-pressed="false" aria-describedby="break-what" disabled>Break the Charm</button>
   </div>
+  <div id="charm-macros" class="macros-panel" hidden>
+    <div class="macros-head">
+      <span id="charm-macros-title">Charm Dials</span>
+      <button id="reset-macros" type="button" class="btn-sm">Reset Dials</button>
+    </div>
+    <div id="charm-macros-grid" class="macros-grid"></div>
+  </div>
   <p class="sub" id="break-what">Break the Charm puts in one that sends broken numbers and reports ten times the time it may use. The player sets it aside, and the song goes on. Mended, the earlier Charm comes right back.</p>
 
   <div class="row">
@@ -74,8 +86,73 @@
     const charm = document.getElementById('charm');
     const original = document.getElementById('original-mix');
     const broken = document.getElementById('break');
+    const macrosWrap = document.getElementById('charm-macros');
+    const macrosTitle = document.getElementById('charm-macros-title');
+    const macrosGrid = document.getElementById('charm-macros-grid');
+    const resetMacrosBtn = document.getElementById('reset-macros');
     const BROKEN = '3';
     let whole = '1'; // the Charm that comes back when the broken one is taken out
+
+    // Normalized (0..1) macro dial specs matching CharmMode::macros in minstrel-engine.
+    const CHARM_MACROS = {
+      '4': [
+        { name: 'Echo Send', def: 0.32 / 0.75 },
+        { name: 'Feedback', def: 0.45 / 0.82 },
+        { name: 'Tape Warmth', def: (0.65 - 0.05) / 0.87 },
+      ],
+      '5': [
+        { name: 'Focus Filter', def: 0.55 },
+        { name: 'Calm Target', def: 0.28 },
+      ],
+    };
+    const macroValues = Object.fromEntries(
+      Object.entries(CHARM_MACROS).map(([mode, specs]) => [mode, specs.map(s => s.def)])
+    );
+
+    const renderMacroDials = () => {
+      const specs = CHARM_MACROS[charm.value];
+      macrosGrid.textContent = '';
+      if (!specs) {
+        macrosWrap.hidden = true;
+        return;
+      }
+      macrosWrap.hidden = false;
+      macrosTitle.textContent = `${charm.selectedOptions[0].textContent} Dials`;
+      const values = macroValues[charm.value];
+      specs.forEach((spec, index) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'macro-dial';
+        const lbl = document.createElement('label');
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = spec.name;
+        const pctSpan = document.createElement('span');
+        pctSpan.textContent = `${Math.round(values[index] * 100)}%`;
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.min = '0';
+        input.max = '100';
+        input.step = '1';
+        input.value = String(Math.round(values[index] * 100));
+        input.setAttribute('aria-label', spec.name);
+        input.oninput = () => {
+          const norm = Number(input.value) / 100;
+          values[index] = norm;
+          pctSpan.textContent = `${Math.round(norm * 100)}%`;
+          if (node) node.port.postMessage({ type: 'charm-macro', index, value: norm });
+        };
+        lbl.append(nameSpan, pctSpan);
+        wrap.append(lbl, input);
+        macrosGrid.append(wrap);
+      });
+    };
+
+    resetMacrosBtn.onclick = () => {
+      const specs = CHARM_MACROS[charm.value];
+      if (!specs) return;
+      macroValues[charm.value] = specs.map(s => s.def);
+      if (node) node.port.postMessage({ type: 'reset-charm-macros' });
+      renderMacroDials();
+    };
 
     // Only what the engine answers is shown, never what was asked for.
     const showCharm = ({ badge }) => {
@@ -98,6 +175,9 @@
       broken.setAttribute('aria-pressed', isBroken);
       broken.textContent = isBroken ? 'Mend the Charm' : 'Break the Charm';
       node.port.postMessage({ type: 'charm', mode: Number(charm.value) });
+      const saved = macroValues[charm.value];
+      if (saved) saved.forEach((value, index) => node.port.postMessage({ type: 'charm-macro', index, value }));
+      renderMacroDials();
       original.disabled = charm.value === '0';
       bypass(false); // somebody who chooses a Charm wants to hear it
       showCharm(heard);

@@ -253,6 +253,24 @@ fn web_charm_harness_runs_beatrify_voice_hostile_stall_and_original_mix_bypass()
         assert_eq!(charm_badge(), 1, "mode {mode} must report CHARM ACTIVE");
     }
 
+    // 2b. Macro dials: Pocket Dub (3 dials) and Deep Work Focus (2 dials) update live, clamp, reject NaN, and reset.
+    set_charm_mode(4);
+    assert_eq!(charm_macro_count(), 3);
+    let default_send = charm_macro_value(0);
+    assert!((0.42..0.44).contains(&default_send));
+    assert!(set_charm_macro(0, 0.9));
+    assert!((charm_macro_value(0) - 0.9).abs() < 1e-6);
+    assert!(!set_charm_macro(0, f32::NAN));
+    assert!(!set_charm_macro(3, 0.5));
+    reset_charm_macros();
+    assert!((charm_macro_value(0) - default_send).abs() < 1e-6);
+
+    set_charm_mode(5);
+    assert_eq!(charm_macro_count(), 2);
+    assert!(set_charm_macro(1, 0.15));
+    assert!((charm_macro_value(1) - 0.15).abs() < 1e-6);
+    assert_eq!(charm_macro_value(2), -1.0);
+
     // 3. Hostile Stall -> sheds immediately onto CHARM SHED (2) / BypassDsp (3) with 0 NaNs!
     set_charm_mode(3);
     for _ in 0..32 {

@@ -171,7 +171,51 @@ impl CharmMode {
             Self::DeepWorkFocus => "deep-work-focus",
         }
     }
+
+    /// Static normalized (`0.0..=1.0`) macro dial specifications exposed for this charm mode (`0..=4` dials).
+    pub const fn macros(self) -> &'static [CharmMacroSpec] {
+        match self {
+            Self::PocketDub => &POCKET_DUB_MACROS,
+            Self::DeepWorkFocus => &DEEP_WORK_MACROS,
+            Self::None | Self::Beatrify | Self::VoiceOverlay | Self::HostileStall => &[],
+        }
+    }
 }
+
+/// Metadata for one normalized (`0.0..=1.0`) user-facing macro dial on a [`CharmMode`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharmMacroSpec {
+    /// Display label for the macro dial (for example `"Echo Send"`).
+    pub name: &'static str,
+    /// Default normalized position (`0.0..=1.0`) matching the charm's initial DSP state.
+    pub default_normalized: f32,
+}
+
+const POCKET_DUB_MACROS: [CharmMacroSpec; 3] = [
+    CharmMacroSpec {
+        name: "Echo Send",
+        default_normalized: 0.32 / 0.75,
+    },
+    CharmMacroSpec {
+        name: "Feedback",
+        default_normalized: 0.45 / 0.82,
+    },
+    CharmMacroSpec {
+        name: "Tape Warmth",
+        default_normalized: (0.65 - 0.05) / 0.87,
+    },
+];
+
+const DEEP_WORK_MACROS: [CharmMacroSpec; 2] = [
+    CharmMacroSpec {
+        name: "Focus Filter",
+        default_normalized: 0.55,
+    },
+    CharmMacroSpec {
+        name: "Calm Target",
+        default_normalized: 0.28,
+    },
+];
 
 /// Bridges any `#![no_std]` [`familiar_charm_abi::RuneCharmProcessor`] into Minstrel's [`HostedCharm`] supervisor.
 pub struct AbiCharmAdapter<C: familiar_charm_abi::RuneCharmProcessor>(pub C);
@@ -256,7 +300,9 @@ pub struct CharmRuntime {
     voice: PreStagedVoiceOverlayCharm,
     hostile: HostileStallCharm,
     pocket_dub: Box<AbiCharmAdapter<familiar_charm_abi::charms::PocketDubCharm>>,
+    pocket_dub_macros: [f32; 3],
     deep_work: AbiCharmAdapter<familiar_charm_abi::charms::DeepWorkFocusCharm>,
+    deep_work_macros: [f32; 2],
     dry_left: Vec<f32>,
     dry_right: Vec<f32>,
     wet_left: Vec<f32>,
@@ -290,7 +336,16 @@ impl CharmRuntime {
             pocket_dub: Box::new(AbiCharmAdapter(
                 familiar_charm_abi::charms::PocketDubCharm::default(),
             )),
+            pocket_dub_macros: [
+                POCKET_DUB_MACROS[0].default_normalized,
+                POCKET_DUB_MACROS[1].default_normalized,
+                POCKET_DUB_MACROS[2].default_normalized,
+            ],
             deep_work: AbiCharmAdapter(familiar_charm_abi::charms::DeepWorkFocusCharm::default()),
+            deep_work_macros: [
+                DEEP_WORK_MACROS[0].default_normalized,
+                DEEP_WORK_MACROS[1].default_normalized,
+            ],
             dry_left: vec![0.0; max_block_frames],
             dry_right: vec![0.0; max_block_frames],
             wet_left: vec![0.0; max_block_frames],
@@ -312,6 +367,103 @@ impl CharmRuntime {
     /// Returns the currently selected charm mode.
     pub const fn mode(&self) -> CharmMode {
         self.mode
+    }
+
+    /// Returns the macro dial specifications for the currently selected charm mode (`0..=4` dials).
+    pub const fn macro_specs(&self) -> &'static [CharmMacroSpec] {
+        self.mode.macros()
+    }
+
+    /// Reads the current normalized (`0.0..=1.0`) value of macro dial `index` on the active charm mode,
+    /// or `None` when `index` is out of range for the active mode.
+    pub fn macro_param(&self, index: u8) -> Option<f32> {
+        let idx = usize::from(index);
+        match self.mode {
+            CharmMode::PocketDub => self.pocket_dub_macros.get(idx).copied(),
+            CharmMode::DeepWorkFocus => self.deep_work_macros.get(idx).copied(),
+            CharmMode::None
+            | CharmMode::Beatrify
+            | CharmMode::VoiceOverlay
+            | CharmMode::HostileStall => None,
+        }
+    }
+
+    /// Updates macro dial `index` on the active charm mode with a normalized (`0.0..=1.0`) value without allocation.
+    ///
+    /// Non-finite inputs or out-of-range dial indices are ignored and return `false`.
+    pub fn set_macro_param(&mut self, index: u8, normalized: f32) -> bool {
+        self.set_mode_macro_param(self.mode, index, normalized)
+    }
+
+    /// Updates macro dial `index` on `mode` with a normalized (`0.0..=1.0`) value without allocation.
+    ///
+    /// Non-finite inputs or out-of-range dial indices are ignored and return `false`.
+    pub fn set_mode_macro_param(&mut self, mode: CharmMode, index: u8, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+        let clamped = normalized.clamp(0.0, 1.0);
+        let idx = usize::from(index);
+        match mode {
+            CharmMode::PocketDub => {
+                let Some(slot) = self.pocket_dub_macros.get_mut(idx) else {
+                    return false;
+                };
+                *slot = clamped;
+                self.apply_pocket_dub_macros();
+                true
+            }
+            CharmMode::DeepWorkFocus => {
+                let Some(slot) = self.deep_work_macros.get_mut(idx) else {
+                    return false;
+                };
+                *slot = clamped;
+                self.apply_deep_work_macros();
+                true
+            }
+            CharmMode::None
+            | CharmMode::Beatrify
+            | CharmMode::VoiceOverlay
+            | CharmMode::HostileStall => false,
+        }
+    }
+
+    /// Resets all macro dials on the active charm mode to their default positions without allocation.
+    pub fn reset_macro_params(&mut self) {
+        match self.mode {
+            CharmMode::PocketDub => {
+                self.pocket_dub_macros = [
+                    POCKET_DUB_MACROS[0].default_normalized,
+                    POCKET_DUB_MACROS[1].default_normalized,
+                    POCKET_DUB_MACROS[2].default_normalized,
+                ];
+                self.apply_pocket_dub_macros();
+            }
+            CharmMode::DeepWorkFocus => {
+                self.deep_work_macros = [
+                    DEEP_WORK_MACROS[0].default_normalized,
+                    DEEP_WORK_MACROS[1].default_normalized,
+                ];
+                self.apply_deep_work_macros();
+            }
+            CharmMode::None
+            | CharmMode::Beatrify
+            | CharmMode::VoiceOverlay
+            | CharmMode::HostileStall => {}
+        }
+    }
+
+    fn apply_pocket_dub_macros(&mut self) {
+        let [send, feedback, warmth] = self.pocket_dub_macros;
+        self.pocket_dub
+            .0
+            .set_macros(send * 0.75, feedback * 0.82, 0.05 + warmth * 0.87);
+    }
+
+    fn apply_deep_work_macros(&mut self) {
+        let [focus_depth, calm_target] = self.deep_work_macros;
+        let energy_permille = (calm_target * 1000.0).round().clamp(0.0, 1000.0) as u16;
+        self.deep_work.0.set_macros(focus_depth, energy_permille);
     }
 
     /// Engages or releases the 50 ms clickless Original Mix bypass without losing the selected mode.
@@ -1612,5 +1764,80 @@ mod tests {
             }
         }
         assert_eq!(song.repeated(), 2);
+    }
+
+    #[test]
+    fn macro_dials_shape_pocket_dub_and_deep_work_and_reset_cleanly() {
+        let mut runtime = CharmRuntime::new(48_000, 128);
+        assert_eq!(runtime.macro_specs().len(), 0);
+        assert!(!runtime.set_macro_param(0, 0.5));
+
+        // 1. Pocket Dub exposes 3 normalized dials and rejects NaN / out-of-range indices.
+        runtime.set_mode(CharmMode::PocketDub);
+        assert_eq!(runtime.macro_specs().len(), 3);
+        assert!(!runtime.set_macro_param(0, f32::NAN));
+        assert!(!runtime.set_macro_param(3, 0.5));
+
+        let render_dub = |send_norm: f32| {
+            let mut rt = CharmRuntime::new(48_000, 128);
+            rt.set_mode(CharmMode::PocketDub);
+            assert!(rt.set_macro_param(0, send_norm));
+            let mut buf = vec![0.0_f32; 48_000 * 2];
+            for frame in 0..4_800 {
+                let s = 0.4 * ((frame as f32) * 0.08).sin();
+                buf[frame * 2] = s;
+                buf[frame * 2 + 1] = s;
+            }
+            rt.process_interleaved_in_place(&mut buf);
+            // Measure echo tail energy between 0.35 s and 0.60 s after dry burst stopped at 0.10 s.
+            buf[16_800 * 2..28_800 * 2]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+        };
+        let dry_tail = render_dub(0.0);
+        let full_tail = render_dub(1.0);
+        assert!(
+            dry_tail < 1e-6,
+            "zero Echo Send must produce silent dub tail ({dry_tail})"
+        );
+        assert!(
+            full_tail > 1.0,
+            "full Echo Send must produce audible dub tail ({full_tail})"
+        );
+
+        assert!(runtime.set_macro_param(0, 1.5));
+        assert_eq!(runtime.macro_param(0), Some(1.0));
+        runtime.reset_macro_params();
+        assert!(
+            (runtime.macro_param(0).unwrap() - POCKET_DUB_MACROS[0].default_normalized).abs()
+                < 1e-6
+        );
+
+        // 2. Deep Work Focus exposes 2 normalized dials (Focus Filter + Calm Target).
+        runtime.set_mode(CharmMode::DeepWorkFocus);
+        assert_eq!(runtime.macro_specs().len(), 2);
+        assert!(!runtime.set_macro_param(2, 0.5));
+
+        let render_focus = |depth_norm: f32| {
+            let mut rt = CharmRuntime::new(48_000, 128);
+            rt.set_mode(CharmMode::DeepWorkFocus);
+            assert!(rt.set_macro_param(0, depth_norm));
+            let mut buf = vec![0.0_f32; 8_192 * 2];
+            for (i, pair) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                // High-frequency Nyquist/2 tone attenuated strongly by deeper focus filter.
+                let hi = if i % 2 == 0 { 0.3 } else { -0.3 };
+                pair[0] = hi;
+                pair[1] = hi;
+            }
+            rt.process_interleaved_in_place(&mut buf);
+            buf[4_096 * 2..].iter().map(|x| x * x).sum::<f32>()
+        };
+        let open_energy = render_focus(0.0);
+        let deep_energy = render_focus(1.0);
+        assert!(
+            deep_energy < open_energy * 0.25,
+            "max Focus Filter must attenuate high-frequency distraction ({deep_energy} vs {open_energy})"
+        );
     }
 }
