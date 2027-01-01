@@ -74,6 +74,12 @@ while !controls.is_finished() {
 
 - **Several songs in one file,** with transitions between songs. The [format](https://github.com/signalsandsorcery/runepact-contract) does not have that yet either.
 
+## Questions, bugs and changes
+
+Ask in [Discussions](https://github.com/orgs/signalsandsorcery/discussions). Report a bug in [this repository's issues](https://github.com/signalsandsorcery/minstrel-audio-player/issues).
+Before you send a change, read [how to contribute](https://github.com/signalsandsorcery/.github/blob/main/CONTRIBUTING.md). A security problem goes by
+[this way](https://github.com/signalsandsorcery/.github/blob/main/SECURITY.md), not into an issue.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
