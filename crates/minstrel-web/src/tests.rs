@@ -272,3 +272,32 @@ fn web_charm_harness_runs_beatrify_voice_hostile_stall_and_original_mix_bypass()
         process(MAX_FRAMES);
     }
 }
+
+#[test]
+fn runepact_v1_open_sasplay_opens_renders_and_switches_scenes() {
+    let song_bytes = include_bytes!("../../minstrel-engine/tests/two-scenes-v1.sasplay");
+    let ptr = alloc_bytes(song_bytes.len());
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` holds `song_bytes.len()` writable bytes from `alloc_bytes`.
+    let count = unsafe {
+        core::ptr::copy_nonoverlapping(song_bytes.as_ptr(), ptr, song_bytes.len());
+        let n = start_sasplay(ptr, song_bytes.len(), true);
+        free_bytes(ptr, song_bytes.len());
+        n
+    };
+    assert_eq!(count, 2);
+    assert_eq!(scene_count(), 2);
+    let t0 = theme_of_scene(0);
+    let t1 = theme_of_scene(1);
+    assert!(t0 >= 0 && t1 >= 0 && t0 != t1);
+
+    assert!(play(16) > 0.0);
+    assert_eq!(current_theme(), t0 as u32);
+
+    let before = scene_report();
+    trigger_theme(t1 as u32);
+    play(1);
+    let code = answered(before, scene_report());
+    assert_eq!(code, QUEUED);
+    assert_eq!(pending_theme(), t1 as u32);
+}
