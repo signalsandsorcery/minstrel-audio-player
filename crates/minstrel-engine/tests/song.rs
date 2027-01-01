@@ -113,7 +113,13 @@ fn a_scene_asked_for_comes_through_its_own_join() {
 fn the_song_says_when_it_goes_on_by_itself() {
     let song = song();
     let mut listener = Listener::new(&song, Ending::Stop, 128);
-    let intro = song.song().step(None, 0, Some(1)).unwrap().join.frames.len();
+    let intro = song
+        .song()
+        .step(None, 0, Some(1))
+        .unwrap()
+        .join
+        .frames
+        .len();
     listener.hear_to(intro + 128);
     let coming = listener.controls.coming();
     let leaves = expected(&song, &[0], Some(1), false).len() as u64 / 2;
