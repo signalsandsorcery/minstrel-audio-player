@@ -12,9 +12,9 @@ publish = false
 
 # Published Signals & Sorcery components.
 [workspace.dependencies]
-aethergate = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "72c98f4bc1b688adc10fde9d84956ab493a02f7f" }
-aethergate-android = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "72c98f4bc1b688adc10fde9d84956ab493a02f7f" }
-aethergate-web = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "72c98f4bc1b688adc10fde9d84956ab493a02f7f" }
+aethergate = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "a564e3228f03c63efacfd2393a0d56eccfda122f" }
+aethergate-android = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "a564e3228f03c63efacfd2393a0d56eccfda122f" }
+aethergate-web = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "a564e3228f03c63efacfd2393a0d56eccfda122f" }
 cantrips = { git = "https://github.com/signalsandsorcery/cantrips-audio-dsp", rev = "eefa99b633bc9393e6675932a963c23d39595ee0" }
 familiar-charm-abi = { git = "https://github.com/signalsandsorcery/familiar-plugin-sdk", rev = "c280d8b9232fa448d5797eb417c8976fc0734f2a" }
 orrery-time = "0.4.1"
