@@ -520,6 +520,8 @@ impl Arrival {
 pub struct ArrivingSong {
     arrival: Arc<Arrival>,
     names: Vec<(String, String)>,
+    /// Tempo and energy of each scene, where the song gives them.
+    feel: Vec<(Option<f64>, Option<f64>)>,
     order: Vec<usize>,
     stay_place: Option<usize>,
     places: Vec<usize>,
@@ -597,6 +599,7 @@ pub fn open_arriving_song<R: ReadAt>(
     plan.extend(0..arrival.sounds.len());
     let arriving = ArrivingSong {
         arrival: Arc::clone(&arrival),
+        feel: scenes.clone().map(|s| (s.bpm, s.energy())).collect(),
         names: scenes.map(|s| (s.id.clone(), s.name.clone())).collect(),
         order: reader.order().to_vec(),
         stay_place: reader.stay().map(|stay| stay.place),
@@ -624,6 +627,16 @@ impl ArrivingSong {
     /// Id and name of each scene, sorted by id as in [`Song::scenes`].
     pub fn scenes(&self) -> &[(String, String)] {
         &self.names
+    }
+
+    /// A scene's tempo in beats a minute, when the song gives one.
+    pub fn bpm(&self, scene: usize) -> Option<f64> {
+        self.feel.get(scene)?.0
+    }
+
+    /// A scene's energy from 0 to 1, when the song gives one.
+    pub fn energy(&self, scene: usize) -> Option<f64> {
+        self.feel.get(scene)?.1
     }
 
     /// The scenes in the order of the arrangement.

@@ -78,6 +78,12 @@ fn a_song_that_has_arrived_sounds_as_one_opened_whole() {
         .iter()
         .map(|s| (s.id.clone(), s.name.clone()));
     assert_eq!(song.scenes(), names.collect::<Vec<_>>());
+    for (i, scene) in whole.song().scenes.iter().enumerate() {
+        assert_eq!(song.bpm(i), scene.bpm);
+        assert_eq!(song.energy(i), scene.energy());
+    }
+    assert!(song.bpm(0).is_some());
+    assert_eq!(song.bpm(whole.song().scenes.len()), None);
 
     let asks = [
         whole.theme_of_scene(0).unwrap(),
