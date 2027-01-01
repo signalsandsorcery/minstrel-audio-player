@@ -16,7 +16,7 @@ aethergate = { git = "https://github.com/signalsandsorcery/aethergate-audio-plat
 aethergate-android = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "72c98f4bc1b688adc10fde9d84956ab493a02f7f" }
 aethergate-web = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform", rev = "72c98f4bc1b688adc10fde9d84956ab493a02f7f" }
 cantrips = { git = "https://github.com/signalsandsorcery/cantrips-audio-dsp", rev = "eefa99b633bc9393e6675932a963c23d39595ee0" }
-familiar-charm-abi = { git = "https://github.com/signalsandsorcery/familiar-plugin-sdk", rev = "15ae74c4b9aef4541cf6a5cdcea46429ab5e7281" }
+familiar-charm-abi = { git = "https://github.com/signalsandsorcery/familiar-plugin-sdk", rev = "1ff86249ad8f41c8f3c4d51ff9add4eab7e7771a" }
 orrery-time = "0.4.1"
 procession = { git = "https://github.com/signalsandsorcery/procession-timeline-engine", rev = "0b411bfd99636c452bf22b3fb7ba4255443b9d4c" }
 runepact = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "697b76903558909a13515cddc98a2c8dd906418a" }

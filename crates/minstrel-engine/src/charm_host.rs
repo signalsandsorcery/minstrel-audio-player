@@ -35,6 +35,8 @@ pub enum CharmShedReason {
     Thermal,
     /// The device asked for more frames than the host was built for.
     OversizedBlock,
+    /// The charm gave up in the middle of a block: a charm in a sandbox trapped or used up its fuel.
+    Failed,
 }
 
 /// How hot the device says it is.
@@ -183,6 +185,10 @@ impl<C: familiar_charm_abi::RuneCharmProcessor> HostedCharm for AbiCharmAdapter<
             CharmQualityTier::BypassDsp => familiar_charm_abi::QualityTier::BypassDsp,
         };
         self.0.set_quality(abi_tier);
+    }
+
+    fn failed(&self) -> bool {
+        self.0.failed()
     }
 
     fn process_block(
@@ -509,6 +515,11 @@ pub trait HostedCharm {
     /// Updates charm complexity when the host changes quality tiers.
     fn set_quality(&mut self, tier: CharmQualityTier);
 
+    /// Whether the charm gave up in the middle of the last block. The host then stops it, and fades out what was heard.
+    fn failed(&self) -> bool {
+        false
+    }
+
     /// Processes song audio and optional additive overlays in place.
     fn process_block(
         &mut self,
@@ -538,8 +549,9 @@ pub trait HostedCharm {
 /// A charm that was shed early, for load or heat, comes back by itself after the
 /// cooldown. So does one that missed a deadline: a busy phone can take the
 /// processor away once without the charm being at fault. A third miss without a
-/// clean minute after the one before, a non-finite sample, or a block longer than
-/// promised stops the charm until [`CharmHost::set_enabled`] switches it off and on.
+/// clean minute after the one before, a non-finite sample, a charm that gave up in
+/// the middle of a block, or a block longer than promised stops the charm until
+/// [`CharmHost::set_enabled`] switches it off and on.
 pub struct CharmHost {
     ramp_samples: usize,
     cooldown_samples: usize,
@@ -699,7 +711,7 @@ impl CharmHost {
         let audible = self.wet_mix > 0.0 || self.overlay_mix > 0.0;
         let run_charm = desired_tier != CharmQualityTier::BypassDsp && (self.enabled || audible);
 
-        let mut non_finite_fault = false;
+        let mut fault = false;
         if run_charm {
             self.wet_left[..frames].copy_from_slice(&dry_left[..frames]);
             self.wet_right[..frames].copy_from_slice(&dry_right[..frames]);
@@ -715,22 +727,28 @@ impl CharmHost {
             );
 
             // Scrub non-finite output before it can ever touch the mixer.
-            for i in 0..frames {
-                if !self.wet_left[i].is_finite()
-                    || !self.wet_right[i].is_finite()
-                    || !self.overlay_left[i].is_finite()
-                    || !self.overlay_right[i].is_finite()
-                {
-                    non_finite_fault = true;
-                    break;
-                }
-            }
-            if non_finite_fault {
-                self.latch(charm, CharmShedReason::NonFiniteOutput);
+            let non_finite = [
+                &self.wet_left,
+                &self.wet_right,
+                &self.overlay_left,
+                &self.overlay_right,
+            ]
+            .iter()
+            .any(|side| side[..frames].iter().any(|sample| !sample.is_finite()));
+            fault = non_finite || charm.failed();
+            if fault {
+                self.latch(
+                    charm,
+                    if non_finite {
+                        CharmShedReason::NonFiniteOutput
+                    } else {
+                        CharmShedReason::Failed
+                    },
+                );
             }
         }
 
-        let charm_heard = run_charm && !non_finite_fault;
+        let charm_heard = run_charm && !fault;
         if !charm_heard && audible {
             for side in 0..2 {
                 self.residual[side] = self.last_out[side] - self.last_dry[side];
