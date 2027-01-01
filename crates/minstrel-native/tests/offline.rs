@@ -3,6 +3,7 @@
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn offline(path: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_minstrel"));
@@ -28,6 +29,35 @@ fn a_song_is_rendered_whole() {
         "pcm_sha256": "2e8f159a5158f7b57ffa889e26006de24d1e2b458b4099a8b35cf5313feeb812",
     });
     assert_eq!(heard, expected);
+}
+
+#[test]
+fn what_is_heard_can_be_kept_as_a_wav_file() {
+    let song = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../minstrel-engine/tests/two-scenes.sasplay"
+    );
+    let wav = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("heard.wav");
+    let _ = std::fs::remove_file(&wav);
+    let render = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_minstrel"));
+        command.arg("--offline-wav").arg(song).arg(&wav);
+        command.output().unwrap()
+    };
+    let output = render();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, offline(song).stdout);
+    let heard: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let bytes = std::fs::read(&wav).unwrap();
+    assert_eq!(bytes.len(), 44 + 779_520 * 4);
+    assert_eq!(&bytes[40..44], (779_520u32 * 4).to_le_bytes());
+    let digest = Sha256::digest(&bytes[44..]);
+    let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(heard["pcm_sha256"], digest);
+
+    // A file that is there is not written over.
+    assert_eq!(render().status.code(), Some(2));
+    assert!(std::fs::read(&wav).unwrap() == bytes);
 }
 
 fn offline_charm(mode: &str, path: &str) -> Output {

@@ -30,6 +30,8 @@ See that a song plays whole, without a sound:
 
 ```sh
 cargo run -p minstrel-native -- --offline crates/minstrel-engine/tests/two-scenes.sasplay
+# The same, and what is heard as a WAV file:
+cargo run -p minstrel-native -- --offline-wav crates/minstrel-engine/tests/two-scenes.sasplay heard.wav
 ```
 
 It renders the song from its entrance to the end of its final silence and prints its length, its peak and the SHA-256 of its 16-bit samples.

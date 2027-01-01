@@ -71,7 +71,7 @@ impl OpenError {
             Self::Archive(detail) => (*detail).into(),
             Self::UnsupportedLive => "no qualified native output route".into(),
             Self::Usage => {
-                "minstrel --offline FILE | --offline-charm MODE FILE | --capabilities | --play FILE"
+                "minstrel --offline FILE | --offline-wav FILE NEW.wav | --offline-charm MODE FILE | --capabilities | --play FILE"
                     .into()
             }
         }

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -32,7 +34,7 @@ fn execute() -> Result<(), OpenError> {
             Err(OpenError::UnsupportedLive)
         }
         (Some(command), Some(path), None, None) if command == "--offline" && !path.is_empty() => {
-            render(Path::new(path), None)
+            render(Path::new(path), None, None)
         }
         (Some(command), Some(mode), Some(path), None)
             if command == "--offline-charm" && !path.is_empty() =>
@@ -41,15 +43,21 @@ fn execute() -> Result<(), OpenError> {
                 .to_str()
                 .and_then(CharmMode::parse_name)
                 .ok_or(OpenError::Usage)?;
-            render(Path::new(path), Some(parsed))
+            render(Path::new(path), Some(parsed), None)
+        }
+        (Some(command), Some(path), Some(wav), None)
+            if command == "--offline-wav" && !path.is_empty() && !wav.is_empty() =>
+        {
+            render(Path::new(path), None, Some(Path::new(wav)))
         }
         _ => Err(OpenError::Usage),
     }
 }
 
 /// Plays the whole song with no device, from its entrance to the end of its final silence, and says what was heard.
+/// With `wav`, what is heard is also written there as a 16-bit WAV file; a file that is there already is refused.
 /// `pcm_sha256` is the hash of the output as interleaved 16-bit little-endian samples, to compare with other players.
-fn render(path: &Path, charm_mode: Option<CharmMode>) -> Result<(), OpenError> {
+fn render(path: &Path, charm_mode: Option<CharmMode>, wav: Option<&Path>) -> Result<(), OpenError> {
     let mut owner = SongOwner::default();
     owner.open_with(path, Ending::Stop)?;
     let song = owner.current.expect("successful open installs a song");
@@ -64,6 +72,10 @@ fn render(path: &Path, charm_mode: Option<CharmMode>) -> Result<(), OpenError> {
     let mut digest = Sha256::new();
     // One second of a song that never ends by itself.
     let frames = song.frames.unwrap_or(u64::from(RATE));
+    let mut file = match wav {
+        Some(wav) => Some(start_wav(wav, frames)?),
+        None => None,
+    };
     let mut left = frames;
     while left > 0 {
         let count = left.min(128);
@@ -74,9 +86,16 @@ fn render(path: &Path, charm_mode: Option<CharmMode>) -> Result<(), OpenError> {
         }
         for sample in block {
             peak = peak.max(sample.abs());
-            digest.update(((*sample * 32_768.0).round() as i16).to_le_bytes());
+            let bytes = ((*sample * 32_768.0).round() as i16).to_le_bytes();
+            digest.update(bytes);
+            if let Some(file) = &mut file {
+                file.write_all(&bytes).map_err(OpenError::Io)?;
+            }
         }
         left -= count;
+    }
+    if let Some(file) = &mut file {
+        file.flush().map_err(OpenError::Io)?;
     }
     let digest: String = digest
         .finalize()
@@ -108,6 +127,32 @@ fn render(path: &Path, charm_mode: Option<CharmMode>) -> Result<(), OpenError> {
         );
     }
     Ok(())
+}
+
+/// A new WAV file with the header for `frames` stereo frames of 16 bits.
+fn start_wav(path: &Path, frames: u64) -> Result<BufWriter<File>, OpenError> {
+    // The header counts bytes in 32 bits: 6 hours.
+    let data = frames
+        .checked_mul(4)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .filter(|bytes| *bytes <= u32::MAX - 36)
+        .ok_or_else(|| OpenError::Io(std::io::Error::other("too long for a WAV file")))?;
+    let mut file = BufWriter::new(File::create_new(path).map_err(OpenError::Io)?);
+    let mut header = Vec::with_capacity(44);
+    header.extend(b"RIFF");
+    header.extend((data + 36).to_le_bytes());
+    header.extend(b"WAVEfmt ");
+    header.extend(16u32.to_le_bytes());
+    header.extend(1u16.to_le_bytes()); // whole numbers
+    header.extend(2u16.to_le_bytes()); // channels
+    header.extend(RATE.to_le_bytes());
+    header.extend((RATE * 4).to_le_bytes());
+    header.extend(4u16.to_le_bytes());
+    header.extend(16u16.to_le_bytes());
+    header.extend(b"data");
+    header.extend(data.to_le_bytes());
+    file.write_all(&header).map_err(OpenError::Io)?;
+    Ok(file)
 }
 
 fn main() -> ExitCode {
