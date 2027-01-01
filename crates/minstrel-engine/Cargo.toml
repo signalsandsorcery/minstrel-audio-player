@@ -19,7 +19,7 @@ runepact-reader.workspace = true
 scriptorium-codec.workspace = true
 wayfinder.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 runecraft-rt = "0.4.1"
 
 [dev-dependencies]

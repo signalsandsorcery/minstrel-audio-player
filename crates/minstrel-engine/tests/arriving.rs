@@ -308,3 +308,52 @@ fn a_song_that_arrives_in_time_repeats_nothing() {
     assert_eq!((song.repeated(), song.waited()), (0, 0));
     assert!(heard == whole);
 }
+
+/// Plays the song to its end over a line that gives `per_second(t)` blocks at second `t`. Gives the song and, for the first
+/// time it went on after a repeat, whether all of it was there.
+fn over(per_second: impl Fn(f64) -> f64) -> (ArrivingSong, Option<bool>) {
+    let (song, mut loader) = arriving(SONGS[0]);
+    (0..6).for_each(|_| assert!(loader.step().unwrap()));
+    let mut process = song.start(Ending::Stop, Arc::default());
+    let (mut due, mut went_on) = (1.0, None);
+    let mut buffer = [0.0; CALL * 2];
+    for call in 0..30 * RATE as usize / CALL {
+        let second = CALL as f64 / f64::from(RATE);
+        due += per_second(call as f64 * second) * second;
+        while due >= 1.0 {
+            loader.step().unwrap();
+            due -= 1.0;
+        }
+        let repeating = song.repeats();
+        process.render_interleaved(CALL, 2, &mut buffer);
+        if repeating && !song.repeats() && went_on.is_none() {
+            went_on = Some(song.loaded().0 == song.loaded().1);
+        }
+    }
+    (song, went_on)
+}
+
+/// Blocks in a second when a song comes as fast as it is played.
+const AS_PLAYED: f64 = RATE as f64 / 4096.0;
+
+#[test]
+fn a_slow_song_goes_on_as_soon_as_the_rest_will_come_in_time() {
+    // The passage ends after 4 seconds. The line is fast at first, and slower than playback from then on.
+    let slow = |times: f64| move |t: f64| AS_PLAYED * if t < 1.5 { 4.0 } else { times };
+    for times in [0.5, 0.7] {
+        let (song, went_on) = over(slow(times));
+        assert_eq!(song.waited(), 0, "{times}");
+        assert!(song.repeated() > 0, "{times}");
+        assert_eq!(went_on, Some(false), "{times}: it waited for all of it");
+    }
+    // What came early makes up for this one.
+    let (song, _) = over(slow(0.85));
+    assert_eq!((song.waited(), song.repeated()), (0, 0));
+}
+
+#[test]
+fn a_song_that_was_fast_and_comes_no_more_is_not_trusted() {
+    let (song, went_on) = over(|t| if t < 1.5 { AS_PLAYED * 4.0 } else { 0.0 });
+    assert_eq!((song.waited(), went_on), (0, None));
+    assert!(song.repeats());
+}

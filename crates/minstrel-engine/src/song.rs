@@ -3,7 +3,6 @@
 //! sounds at every frame. This module copies samples.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -74,6 +73,8 @@ pub struct PlayableSong {
     places: Vec<usize>,
     /// The audio of each join. A join's id is its position here.
     clips: Arc<[Clip]>,
+    /// For each join (`BridgeId`), `enter_at - clip_frames` so bridge playback aligns to the incoming scene's downbeat `0`.
+    bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
 }
@@ -109,14 +110,17 @@ fn playable(song: Arc<Song>, places: Vec<usize>, first: usize) -> Result<Playabl
         song: &song,
         ids: BTreeMap::new(),
         clips: Vec::new(),
+        offsets: Vec::new(),
     };
     let stop = graph(&mut joins, &places, first, Ending::Stop)?;
     let start_over = graph(&mut joins, &places, first, Ending::StartOver)?;
     let clips = joins.clips.into();
+    let bridge_offsets = joins.offsets.into();
     Ok(PlayableSong {
         song,
         places,
         clips,
+        bridge_offsets,
         stop,
         start_over,
     })
@@ -127,6 +131,7 @@ struct Joins<'a> {
     song: &'a Song,
     ids: BTreeMap<(Edge, Edge), BridgeId>,
     clips: Vec<Clip>,
+    offsets: Vec<i64>,
 }
 
 impl Joins<'_> {
@@ -136,6 +141,7 @@ impl Joins<'_> {
         let clip = (frames > 0).then(|| {
             let id = *self.ids.entry((from, to)).or_insert_with(|| {
                 self.clips.push(join.clip.clone());
+                self.offsets.push(join.enter_at as i64 - frames as i64);
                 BridgeId(self.clips.len() as u32 - 1)
             });
             (id, frames)
@@ -268,12 +274,20 @@ impl PlayableSong {
         let mut director = JoinDirector::new(graph.clone());
         // The artist's Stay repeats its passage once in a visit.
         director.set_stay_limit(1);
+        let tempos = self
+            .song
+            .scenes
+            .iter()
+            .map(|s| bpm_to_milli(s.bpm))
+            .collect();
         let player = SongPlayer::new(
             SongBacking::Resident {
                 song: Arc::clone(&self.song),
                 clips: Arc::clone(&self.clips),
             },
             self.places.clone(),
+            tempos,
+            Arc::clone(&self.bridge_offsets),
             director,
         );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
@@ -286,6 +300,7 @@ pub struct StreamingPlayableSong<R: ReadAt> {
     reader: StreamingSong<R>,
     places: Vec<usize>,
     join_edges: Arc<[(Edge, Edge)]>,
+    bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
 }
@@ -352,14 +367,17 @@ fn open_streaming_impl<R: ReadAt>(
         reader: &reader,
         ids: BTreeMap::new(),
         edges: Vec::new(),
+        offsets: Vec::new(),
     };
     let stop = streaming_graph(&mut joins, &places, 0, Ending::Stop)?;
     let start_over = streaming_graph(&mut joins, &places, 0, Ending::StartOver)?;
     let join_edges = joins.edges.into();
+    let bridge_offsets = joins.offsets.into();
     Ok(StreamingPlayableSong {
         reader,
         places,
         join_edges,
+        bridge_offsets,
         stop,
         start_over,
     })
@@ -369,6 +387,7 @@ struct StreamingJoins<'a, R: ReadAt> {
     reader: &'a StreamingSong<R>,
     ids: BTreeMap<(Edge, Edge), BridgeId>,
     edges: Vec<(Edge, Edge)>,
+    offsets: Vec<i64>,
 }
 
 impl<R: ReadAt> StreamingJoins<'_, R> {
@@ -378,6 +397,7 @@ impl<R: ReadAt> StreamingJoins<'_, R> {
         let clip = (frames > 0).then(|| {
             let id = *self.ids.entry((from, to)).or_insert_with(|| {
                 self.edges.push((from, to));
+                self.offsets.push(join.enter_at as i64 - frames as i64);
                 BridgeId(self.edges.len() as u32 - 1)
             });
             (id, frames)
@@ -459,6 +479,12 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
         };
         let mut director = JoinDirector::new(graph);
         director.set_stay_limit(1);
+        let tempos = self
+            .reader
+            .scenes()
+            .iter()
+            .map(|s| bpm_to_milli(s.bpm))
+            .collect();
         let player = SongPlayer::new(
             SongBacking::Streaming {
                 reader: Box::new(self.reader),
@@ -466,6 +492,8 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
                 scratch: vec![0.0; 1024],
             },
             self.places,
+            tempos,
+            self.bridge_offsets,
             director,
         );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
@@ -475,6 +503,9 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
 /// Frames of one block of an [`ArrivingSong`].
 const BLOCK: usize = 4096;
 const NONE: u64 = u64::MAX;
+/// How many of the last half seconds tell how fast a song arrives now.
+const LATELY: usize = 5;
+const HALF_SECOND: u64 = RATE as u64 / 2;
 
 /// 16-bit stereo frames, side by side.
 type Block = Box<[[i16; 2]]>;
@@ -517,22 +548,17 @@ impl Arrival {
         let block = self.sounds[sound].blocks.get(at / BLOCK)?.get()?;
         block.get(at % BLOCK..)
     }
-
-    /// Whether all these frames of a sound are there. One load for each block.
-    fn whole(&self, sound: usize, frames: Range<u64>) -> bool {
-        let (first, end) = (frames.start as usize / BLOCK, frames.end as usize);
-        let blocks = self.sounds[sound].blocks.get(first..end.div_ceil(BLOCK));
-        frames.is_empty() || blocks.is_some_and(|b| b.iter().all(|b| b.get().is_some()))
-    }
 }
 
 /// A song that plays while it arrives. Its [`Loader`] reads the sound on a thread of its own and [`ArrivingSong::start`] gives a
 /// process for the audio thread, which never waits.
 ///
 /// A scene with a passage that the artist has prepared to repeat ([`Stay`](MinstrelControls::request_stay)'s) is left only
-/// when what follows is there: the rest of the scene, the join, and the next scene up to the end of its own such passage, or
-/// whole. Until then the passage plays again, and each time it ends the song looks once more. That uses up no Stay and changes
-/// no request; the song itself stands still at the passage's end. Anywhere else the song never makes up a loop: where the
+/// when what follows is there, or will be in time if the song goes on arriving as it has: the rest of the scene, the join, and
+/// the next scene up to the end of its own such passage, or whole. In time means with a tenth to spare, at the slower of two
+/// speeds: since the start, and in the last 2 seconds. Until then the passage plays again, and each time it ends the song looks
+/// once more. That uses up no Stay and changes no request; the song itself stands still at the passage's end. Anywhere else, and
+/// where a line gets slower just before the song goes on or after it, the song never makes up a loop: where the
 /// sound is not there yet it plays silence, the song stands still, and it goes on at the very next frame. All of the decoded song is kept, as an opened [`PlayableSong`] is.
 #[derive(Debug)]
 pub struct ArrivingSong {
@@ -543,6 +569,7 @@ pub struct ArrivingSong {
     order: Vec<usize>,
     stay_place: Option<usize>,
     places: Vec<usize>,
+    bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
 }
@@ -625,6 +652,7 @@ pub fn open_arriving_song<R: ReadAt>(
         order: reader.order().to_vec(),
         stay_place: reader.stay().map(|stay| stay.place),
         places: song.places,
+        bridge_offsets: song.bridge_offsets,
         stop: song.stop,
         start_over: song.start_over,
     };
@@ -724,9 +752,16 @@ impl ArrivingSong {
         self.arrival.after.store(NONE, Ordering::Relaxed);
         self.arrival.waits.store(false, Ordering::Relaxed);
         self.arrival.repeats.store(false, Ordering::Relaxed);
+        let tempos = self
+            .feel
+            .iter()
+            .map(|&(bpm, _)| bpm_to_milli(bpm))
+            .collect();
         let player = SongPlayer::new(
             SongBacking::Arriving(Arc::clone(&self.arrival)),
             self.places.clone(),
+            tempos,
+            Arc::clone(&self.bridge_offsets),
             director,
         );
         MinstrelProcess::with_mode(EngineMode::Song(Box::new(player)), controls)
@@ -843,6 +878,10 @@ pub(crate) struct SongPlayer {
     backing: SongBacking,
     /// The scene of each place.
     scenes: Vec<usize>,
+    /// Tempo of each scene in milli-BPM, where the song specifies one.
+    tempos: Box<[Option<u32>]>,
+    /// For each join (`BridgeId`), `enter_at - clip_frames`.
+    bridge_offsets: Arc<[i64]>,
     director: JoinDirector,
     /// Room for the director's actions: at most four come back at once.
     actions: Vec<DirectorAction>,
@@ -862,6 +901,47 @@ pub(crate) struct SongPlayer {
     run: usize,
     /// The song has gone on in the middle of a block, until [`SongPlayer::went_on`] takes it.
     went_on: bool,
+    /// How fast the song arrives.
+    pace: Pace,
+}
+
+/// How fast a song arrives, in frames that came per frame that was rendered.
+#[derive(Debug, Default)]
+struct Pace {
+    /// Frames rendered, also those in which the song stood still, and those that had come before the first of them.
+    rendered: u64,
+    before: u64,
+    /// What had come at the start of each of the last half seconds, the newest first, and the frames since the newest.
+    halves: [u64; LATELY],
+    since: u64,
+}
+
+impl Pace {
+    /// Before every block.
+    fn block(&mut self, loaded: u64, frames: u64) {
+        if self.rendered == 0 {
+            self.before = loaded;
+            self.halves = [loaded; LATELY];
+        }
+        if self.since >= HALF_SECOND {
+            self.halves.rotate_right(1);
+            self.halves[0] = loaded;
+            self.since = 0;
+        }
+        self.since += frames;
+        self.rendered += frames;
+    }
+
+    /// Whether `missing` frames come before `ahead` are played, with a tenth to spare.
+    fn in_time(&self, loaded: u64, missing: u64, ahead: u64) -> bool {
+        let at = |came: u64, frames: u64| {
+            u128::from(missing) * u128::from(frames) * 10
+                <= u128::from(ahead) * u128::from(came) * 9
+        };
+        let lately = (LATELY as u64 - 1) * HALF_SECOND + self.since;
+        let first = self.halves[LATELY - 1];
+        at(loaded - self.before, self.rendered) && at(loaded - first, lately.min(self.rendered))
+    }
 }
 
 fn copy(frames: &[[i16; 2]], left: &mut [f32], right: &mut [f32]) {
@@ -874,12 +954,25 @@ fn copy(frames: &[[i16; 2]], left: &mut [f32], right: &mut [f32]) {
 /// Changes that can wait to be taken. A block has one or two.
 const CHANGES: usize = 16;
 
+fn bpm_to_milli(bpm: Option<f64>) -> Option<u32> {
+    let bpm = bpm.filter(|&b| b.is_finite() && b > 0.0)?;
+    Some((bpm * 1000.0).round().clamp(1_000.0, 999_000.0) as u32)
+}
+
 impl SongPlayer {
-    fn new(backing: SongBacking, scenes: Vec<usize>, director: JoinDirector) -> Self {
+    fn new(
+        backing: SongBacking,
+        scenes: Vec<usize>,
+        tempos: Box<[Option<u32>]>,
+        bridge_offsets: Arc<[i64]>,
+        director: JoinDirector,
+    ) -> Self {
         let theme = director.snapshot().current_theme;
         Self {
             backing,
             scenes,
+            tempos,
+            bridge_offsets,
             director,
             actions: Vec::with_capacity(8),
             sounds: None,
@@ -890,6 +983,31 @@ impl SongPlayer {
             again: None,
             run: 0,
             went_on: false,
+            pace: Pace::default(),
+        }
+    }
+
+    pub(crate) fn scene_milli_bpm(&self) -> Option<u32> {
+        let scene_idx = *self.scenes.get(self.theme.0 as usize)?;
+        self.tempos.get(scene_idx).copied().flatten()
+    }
+
+    /// Signed scene-local frame (`48_000 Hz`, where `0` is Bar 1, Beat 1 of the active/incoming scene) at the end of the
+    /// last rendered block, or `None` while waiting in silence or after the song ends.
+    pub(crate) fn scene_frame(&self) -> Option<i64> {
+        if let Some(from) = self.again {
+            return Some(from as i64);
+        }
+        if self.waiting {
+            return None;
+        }
+        match self.sounds {
+            Some((SegmentRef::Theme(_), at)) => Some(at as i64),
+            Some((SegmentRef::Bridge(id), at)) => {
+                let offset = self.bridge_offsets.get(id.0 as usize).copied().unwrap_or(0);
+                Some(at as i64 + offset)
+            }
+            None => None,
         }
     }
 
@@ -905,6 +1023,11 @@ impl SongPlayer {
         self.waiting
     }
 
+    /// Whether a passage plays again while the song stands still: it sounds, and its beats go on.
+    pub(crate) fn plays_again(&self) -> bool {
+        self.again.is_some()
+    }
+
     /// How many of the last rendered frames are the song's own, without a stop between them.
     pub(crate) fn run(&self) -> usize {
         self.run
@@ -914,8 +1037,8 @@ impl SongPlayer {
         std::mem::take(&mut self.went_on)
     }
 
-    /// Whether all that follows the passage is there: to the end of this scene's pass, the join, and the next scene to its own
-    /// safe point.
+    /// Whether all that follows the passage is there or will be in time: to the end of this scene's pass, the join, and the next
+    /// scene to its own safe point. Nothing may come later than it is played.
     fn follows(&self, arrival: &Arrival, place: ThemeId, from: u64) -> bool {
         let (graph, now) = (self.director.graph(), self.director.snapshot());
         let Some(spec) = graph.place(place) else {
@@ -928,15 +1051,43 @@ impl SongPlayer {
             None => (Some(spec.seam), Some(spec)),
         };
         let leave = join.map_or(spec.frames, |join| join.leave_frame);
-        arrival.whole(sound(place), from..leave)
-            && (join.and_then(|join| join.clip)).is_none_or(|(clip, frames)| {
-                arrival.whole(arrival.joins[clip.0 as usize], 0..frames)
-            })
-            && next.is_none_or(|next| {
-                let enter = join.map_or(0, |join| join.enter_frame);
-                let safe = (next.stay.map(|stay| stay.leave_frame)).filter(|end| *end > enter);
-                arrival.whole(sound(next.id), enter..safe.unwrap_or(next.frames))
-            })
+        let clip = join.and_then(|join| join.clip);
+        let clip = clip.map(|(clip, frames)| (arrival.joins[clip.0 as usize], 0..frames));
+        let next = next.map(|next| {
+            let enter = join.map_or(0, |join| join.enter_frame);
+            let safe = (next.stay.map(|stay| stay.leave_frame)).filter(|end| *end > enter);
+            (sound(next.id), enter..safe.unwrap_or(next.frames))
+        });
+
+        let loaded = arrival.loaded.load(Ordering::Relaxed);
+        // Frames until the part is played, and those that are not here and come before it.
+        let (mut ahead, mut missing) = (0, 0);
+        for (sound, part) in [Some((sound(place), from..leave)), clip, next]
+            .into_iter()
+            .flatten()
+        {
+            let sound = &arrival.sounds[sound];
+            // The loader takes this scene from here to its end, and the others whole.
+            let first = if ahead == 0 {
+                part.start as usize / BLOCK
+            } else {
+                0
+            };
+            for (b, block) in sound.blocks.iter().enumerate().skip(first) {
+                if block.get().is_some() {
+                    continue;
+                }
+                let start = (b * BLOCK) as u64;
+                missing += (sound.frames as u64 - start).min(BLOCK as u64);
+                let needed = start < part.end && start + BLOCK as u64 > part.start;
+                let when = ahead + start.saturating_sub(part.start);
+                if needed && !self.pace.in_time(loaded, missing, when) {
+                    return false;
+                }
+            }
+            ahead += part.end.saturating_sub(part.start);
+        }
+        true
     }
 
     /// At the end of a prepared passage whose song has not arrived further: plays it again, for at most the rest of the
@@ -1032,6 +1183,10 @@ impl SongPlayer {
         controls: &MinstrelControls,
     ) {
         self.waiting = false;
+        if let SongBacking::Arriving(arrival) = &self.backing {
+            let loaded = arrival.loaded.load(Ordering::Relaxed);
+            self.pace.block(loaded, left.len() as u64);
+        }
         // What happens at this block's first frame is committed; from the next frame on, a request can change it.
         self.change();
         let now = self.frame;

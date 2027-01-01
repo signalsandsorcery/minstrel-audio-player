@@ -38,10 +38,24 @@ pub struct PresentationClock {
     /// [`Self::audible_frame`] as time, in nanoseconds of audio. It runs on through a change of the sample rate.
     pub presentation_time_ns: u64,
     /// When the callback began, in nanoseconds: on the host's monotonic clock (`runecraft_rt::clock`), or in a browser
-    /// the time that the call was given.
+    /// and on Android the time that the call was given.
     pub host_ns: u64,
     /// The exact place in the song, and how it moves on from there.
     place: Place,
+    /// Scene-local beat-grid anchor at the end of the latest rendered block, for beat-locked Rune Charms.
+    pub(crate) scene_beat: Option<SceneBeatSync>,
+}
+
+/// Scene-local beat-grid anchor at the end of the latest rendered block (`48_000 Hz` song frames).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SceneBeatSync {
+    /// Signed scene-local frame at the end of the latest rendered block (in `48_000 Hz` song frames, where `0.0` is
+    /// Bar 1, Beat 1 of the active/incoming scene).
+    pub end_scene_frame: f64,
+    /// Song frames advanced per host device frame during the latest block (`0.0` while paused or waiting for bytes).
+    pub step: f64,
+    /// Active scene tempo in milli-BPM (`0` when the song does not specify a tempo for this scene).
+    pub milli_bpm: u32,
 }
 
 impl PresentationClock {
@@ -138,6 +152,8 @@ pub(crate) struct AudioClock {
     kept: usize,
     /// The scene at the end of what was rendered; `None` if the next block has to say it.
     pub scene: Option<Option<ThemeId>>,
+    /// Scene-local beat-grid anchor at the end of what was rendered.
+    pub scene_beat: Option<SceneBeatSync>,
 }
 
 impl AudioClock {
@@ -153,6 +169,7 @@ impl AudioClock {
             next: 0,
             kept: 0,
             scene: None,
+            scene_beat: None,
         }
     }
 
@@ -239,11 +256,12 @@ impl AudioClock {
             presentation_time_ns: self.time_of(self.audible),
             host_ns: self.host_ns,
             place,
+            scene_beat: self.scene_beat,
         }
     }
 }
 
-const WORDS: usize = 22;
+const WORDS: usize = 27;
 const NONE: u32 = u32::MAX;
 
 /// A [`PresentationClock`] for other threads. The audio thread writes and never waits; a reader that comes while it
@@ -270,14 +288,17 @@ impl Published {
     /// Audio thread only.
     pub fn store(&self, clock: &PresentationClock) {
         let place = clock.place;
+        let sb = clock.scene_beat.unwrap_or_default();
         let flags = u32::from(clock.latency_known)
             | u32::from(place.repeats) << 1
-            | u32::from(place.end.is_some()) << 2;
+            | u32::from(place.end.is_some()) << 2
+            | u32::from(clock.scene_beat.is_some()) << 3;
         let mut words = [0; WORDS];
         words[0] = clock.sample_rate_hz;
         words[1] = clock.output_latency_frames;
         words[2] = flags;
         words[3] = clock.audible_scene.map_or(NONE, |scene| scene.0);
+        words[4] = sb.milli_bpm;
         let wide = [
             clock.rendered_frames,
             clock.output_latency_ns,
@@ -288,8 +309,10 @@ impl Published {
             place.at.to_bits(),
             place.step.to_bits(),
             place.end.unwrap_or(0.0).to_bits(),
+            sb.end_scene_frame.to_bits(),
+            sb.step.to_bits(),
         ];
-        for (pair, value) in words[4..].as_chunks_mut::<2>().0.iter_mut().zip(wide) {
+        for (pair, value) in words[5..].as_chunks_mut::<2>().0.iter_mut().zip(wide) {
             *pair = [value as u32, (value >> 32) as u32];
         }
         let guard = self.guard.load(Ordering::Relaxed);
@@ -310,7 +333,7 @@ impl Published {
             }
             std::hint::spin_loop();
         };
-        let wide = |i: usize| u64::from(words[4 + 2 * i]) | u64::from(words[5 + 2 * i]) << 32;
+        let wide = |i: usize| u64::from(words[5 + 2 * i]) | u64::from(words[6 + 2 * i]) << 32;
         PresentationClock {
             sample_rate_hz: words[0],
             output_latency_frames: words[1],
@@ -328,6 +351,11 @@ impl Published {
                 end: (words[2] & 4 != 0).then_some(f64::from_bits(wide(8))),
                 repeats: words[2] & 2 != 0,
             },
+            scene_beat: (words[2] & 8 != 0).then_some(SceneBeatSync {
+                end_scene_frame: f64::from_bits(wide(9)),
+                step: f64::from_bits(wide(10)),
+                milli_bpm: words[4],
+            }),
         }
     }
 }
@@ -482,6 +510,11 @@ mod tests {
                 end: (!n.is_multiple_of(5)).then_some(n as f64),
                 repeats: n & 2 != 0,
             },
+            scene_beat: (!n.is_multiple_of(4)).then_some(SceneBeatSync {
+                end_scene_frame: n as f64 * 1.5,
+                step: 1.0,
+                milli_bpm: 120_000 + (n as u32 % 40_000),
+            }),
         };
         published.store(&clock(0));
         let done = AtomicU32::new(0);

@@ -1198,13 +1198,13 @@ pub struct MinstrelProcess {
     entered: Option<(u64, ThemeId)>,
 }
 
-/// The host's monotonic clock now, where there is one; in a browser the host gives the time.
-#[cfg(not(target_arch = "wasm32"))]
+/// The host's monotonic clock now. In a browser and on Android the host gives the time.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn host_now(_given: u64) -> u64 {
     runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 fn host_now(given: u64) -> u64 {
     given
 }
@@ -1777,6 +1777,32 @@ impl MinstrelProcess {
         let (place, theme) = before;
         let scene = self.clock.scene.unwrap_or(theme);
         let still = |place: Place| Place { step: 0.0, ..place };
+        self.clock.scene_beat = match &self.mode {
+            EngineMode::Song(player) => {
+                let host_rate = f64::from(self.host_rate.max(1));
+                let step = if moved && (!player.waits() || player.plays_again()) {
+                    f64::from(song::RATE) / host_rate * self.current_playback_rate
+                } else {
+                    0.0
+                };
+                let milli_bpm = player.scene_milli_bpm().unwrap_or(0);
+                player
+                    .scene_frame()
+                    .map(|raw_frame| presentation::SceneBeatSync {
+                        end_scene_frame: raw_frame as f64 - self.song_resampler.ahead(player),
+                        step,
+                        milli_bpm,
+                    })
+                    .or_else(|| {
+                        player.waits().then_some(presentation::SceneBeatSync {
+                            end_scene_frame: 0.0,
+                            step: 0.0,
+                            milli_bpm,
+                        })
+                    })
+            }
+            _ => None,
+        };
         if !moved {
             self.clock.note(start, still(place), scene);
             return;
