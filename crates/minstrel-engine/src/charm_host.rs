@@ -61,6 +61,315 @@ pub struct CharmStatusSnapshot {
     pub wet_mix_permille: u16,
 }
 
+/// User-facing transport badge state for runtime Rune Charms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CharmBadge {
+    /// Base `.sasplay` Original Mix is playing untouched (`CharmMode::None` or 50 ms bypass engaged).
+    #[default]
+    OriginalMix = 0,
+    /// Active Rune Charm is processing within real-time budget.
+    CharmActive = 1,
+    /// Host shed overlays or bypassed charm DSP to protect Tier-0 `.sasplay` playback.
+    CharmShed = 2,
+}
+
+impl CharmBadge {
+    /// Stable numeric code exposed across WebAssembly and FFI boundaries.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Canonical transport badge string (`"ORIGINAL MIX"`, `"CHARM ACTIVE"`, or `"CHARM SHED"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OriginalMix => "ORIGINAL MIX",
+            Self::CharmActive => "CHARM ACTIVE",
+            Self::CharmShed => "CHARM SHED",
+        }
+    }
+}
+
+/// Built-in prototype Rune Charm modes selectable from Web and CLI harnesses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CharmMode {
+    /// No charm selected; dry rail passes straight through.
+    #[default]
+    None = 0,
+    /// Genre beat overlay aligned to the active tempo grid.
+    Beatrify = 1,
+    /// Ahead-of-time staged voice overlay with vocal-window ducking avoidance.
+    VoiceOverlay = 2,
+    /// Over-budget / NaN fault-injection charm proving Tier-0 dry-rail immunity.
+    HostileStall = 3,
+}
+
+impl CharmMode {
+    /// Parses a numeric Web/FFI mode code (`0..=3`, unknown codes map to [`CharmMode::None`]).
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Beatrify,
+            2 => Self::VoiceOverlay,
+            3 => Self::HostileStall,
+            _ => Self::None,
+        }
+    }
+
+    /// Parses a CLI mode flag (`"original-mix"`, `"beatrify"`, `"voice-overlay"`, `"hostile-stall"`).
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name {
+            "none" | "original-mix" => Some(Self::None),
+            "beatrify" => Some(Self::Beatrify),
+            "voice-overlay" => Some(Self::VoiceOverlay),
+            "hostile-stall" => Some(Self::HostileStall),
+            _ => None,
+        }
+    }
+
+    /// Canonical kebab-case mode identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "original-mix",
+            Self::Beatrify => "beatrify",
+            Self::VoiceOverlay => "voice-overlay",
+            Self::HostileStall => "hostile-stall",
+        }
+    }
+}
+
+/// Zero-allocation runtime wrapper combining [`CharmHost`] and the prototype charms for Web and CLI hosts.
+pub struct CharmRuntime {
+    host: CharmHost,
+    mode: CharmMode,
+    original_mix_bypass: bool,
+    milli_bpm: u32,
+    position_tick: u64,
+    block_counter: u64,
+    beatrify: BeatrifyCharm,
+    voice: PreStagedVoiceOverlayCharm,
+    hostile: HostileStallCharm,
+    dry_left: Vec<f32>,
+    dry_right: Vec<f32>,
+}
+
+impl CharmRuntime {
+    /// Pre-allocates all scratch buffers for `max_block_frames` at `sample_rate_hz`.
+    pub fn new(sample_rate_hz: u32, max_block_frames: usize) -> Self {
+        let rate = sample_rate_hz.max(1);
+        let host = CharmHost::new_disabled(rate, max_block_frames);
+        Self {
+            host,
+            mode: CharmMode::None,
+            original_mix_bypass: false,
+            milli_bpm: 120_000,
+            position_tick: 0,
+            block_counter: 0,
+            beatrify: BeatrifyCharm::new(),
+            voice: PreStagedVoiceOverlayCharm::new(),
+            hostile: HostileStallCharm::new(),
+            dry_left: vec![0.0; max_block_frames],
+            dry_right: vec![0.0; max_block_frames],
+        }
+    }
+
+    /// Selects the active prototype charm mode.
+    pub fn set_mode(&mut self, mode: CharmMode) {
+        self.mode = mode;
+        self.host
+            .set_enabled(mode != CharmMode::None && !self.original_mix_bypass);
+    }
+
+    /// Returns the currently selected charm mode.
+    pub const fn mode(&self) -> CharmMode {
+        self.mode
+    }
+
+    /// Engages or releases the 50 ms clickless Original Mix bypass without losing the selected mode.
+    pub fn set_original_mix_bypass(&mut self, bypass: bool) {
+        self.original_mix_bypass = bypass;
+        self.host
+            .set_enabled(self.mode != CharmMode::None && !self.original_mix_bypass);
+    }
+
+    /// Returns true when Original Mix bypass is engaged or no charm is selected.
+    pub const fn is_original_mix_bypass(&self) -> bool {
+        matches!(self.mode, CharmMode::None) || self.original_mix_bypass
+    }
+
+    /// Returns true when the dry rail can pass straight through without invoking the ramp mixer.
+    pub fn is_passthrough(&self) -> bool {
+        self.is_original_mix_bypass() && self.host.status().wet_mix_permille == 0
+    }
+
+    /// Sets the active lookahead tempo in milli-BPM.
+    pub fn set_milli_bpm(&mut self, milli_bpm: u32) {
+        self.milli_bpm = milli_bpm.max(1_000);
+    }
+
+    /// Live status snapshot from the underlying [`CharmHost`].
+    pub fn status(&self) -> CharmStatusSnapshot {
+        self.host.status()
+    }
+
+    /// Current user-facing transport badge (`ORIGINAL MIX`, `CHARM ACTIVE`, or `CHARM SHED`).
+    pub fn badge(&self) -> CharmBadge {
+        if self.is_original_mix_bypass() {
+            CharmBadge::OriginalMix
+        } else if self.host.status().quality_tier >= CharmQualityTier::ShedOverlays {
+            CharmBadge::CharmShed
+        } else {
+            CharmBadge::CharmActive
+        }
+    }
+
+    /// Processes planar stereo slices around the immutable Tier-0 dry rail without heap allocation.
+    pub fn process_planar(
+        &mut self,
+        dry_left: &[f32],
+        dry_right: &[f32],
+        out_left: &mut [f32],
+        out_right: &mut [f32],
+    ) {
+        let frames = dry_left
+            .len()
+            .min(dry_right.len())
+            .min(out_left.len())
+            .min(out_right.len())
+            .min(self.dry_left.len());
+        if self.is_passthrough() {
+            out_left[..frames].copy_from_slice(&dry_left[..frames]);
+            out_right[..frames].copy_from_slice(&dry_right[..frames]);
+            self.advance_clock(frames);
+            return;
+        }
+        let lookahead = CharmLookaheadFrame {
+            sample_rate_hz: self.host.sample_rate_hz,
+            position_tick: self.position_tick,
+            milli_bpm: self.milli_bpm,
+            vocal_occupied: false,
+        };
+        let block_idx = self.block_counter;
+        match self.mode {
+            CharmMode::None | CharmMode::Beatrify => {
+                self.host.process_block(
+                    &mut self.beatrify,
+                    &lookahead,
+                    &dry_left[..frames],
+                    &dry_right[..frames],
+                    &mut out_left[..frames],
+                    &mut out_right[..frames],
+                    15.0,
+                    false,
+                );
+            }
+            CharmMode::VoiceOverlay => {
+                self.host.process_block(
+                    &mut self.voice,
+                    &lookahead,
+                    &dry_left[..frames],
+                    &dry_right[..frames],
+                    &mut out_left[..frames],
+                    &mut out_right[..frames],
+                    18.0,
+                    false,
+                );
+            }
+            CharmMode::HostileStall => {
+                // Inject deterministic 50 ms stall (>100% block budget) + periodic NaN to prove Tier-0 shedding.
+                self.hostile.inject_nan = block_idx % 64 == 8;
+                let cpu_pct = if block_idx >= 4 { 1_000.0 } else { 20.0 };
+                self.host.process_block(
+                    &mut self.hostile,
+                    &lookahead,
+                    &dry_left[..frames],
+                    &dry_right[..frames],
+                    &mut out_left[..frames],
+                    &mut out_right[..frames],
+                    cpu_pct,
+                    false,
+                );
+            }
+        }
+        self.advance_clock(frames);
+    }
+
+    /// Processes an interleaved stereo `[L, R, L, R, ...]` buffer in place without heap allocation.
+    pub fn process_interleaved_in_place(&mut self, interleaved: &mut [f32]) {
+        let frames = (interleaved.len() / 2).min(self.dry_left.len());
+        if self.is_passthrough() {
+            self.advance_clock(frames);
+            return;
+        }
+        for i in 0..frames {
+            self.dry_left[i] = interleaved[i * 2];
+            self.dry_right[i] = interleaved[i * 2 + 1];
+        }
+        let mut out_l = [0.0f32; 256];
+        let mut out_r = [0.0f32; 256];
+        let chunk = frames.min(out_l.len());
+        let lookahead = CharmLookaheadFrame {
+            sample_rate_hz: self.host.sample_rate_hz,
+            position_tick: self.position_tick,
+            milli_bpm: self.milli_bpm,
+            vocal_occupied: false,
+        };
+        let block_idx = self.block_counter;
+        match self.mode {
+            CharmMode::None | CharmMode::Beatrify => {
+                self.host.process_block(
+                    &mut self.beatrify,
+                    &lookahead,
+                    &self.dry_left[..chunk],
+                    &self.dry_right[..chunk],
+                    &mut out_l[..chunk],
+                    &mut out_r[..chunk],
+                    15.0,
+                    false,
+                );
+            }
+            CharmMode::VoiceOverlay => {
+                self.host.process_block(
+                    &mut self.voice,
+                    &lookahead,
+                    &self.dry_left[..chunk],
+                    &self.dry_right[..chunk],
+                    &mut out_l[..chunk],
+                    &mut out_r[..chunk],
+                    18.0,
+                    false,
+                );
+            }
+            CharmMode::HostileStall => {
+                self.hostile.inject_nan = block_idx % 64 == 8;
+                let cpu_pct = if block_idx >= 4 { 1_000.0 } else { 20.0 };
+                self.host.process_block(
+                    &mut self.hostile,
+                    &lookahead,
+                    &self.dry_left[..chunk],
+                    &self.dry_right[..chunk],
+                    &mut out_l[..chunk],
+                    &mut out_r[..chunk],
+                    cpu_pct,
+                    false,
+                );
+            }
+        }
+        for i in 0..chunk {
+            interleaved[i * 2] = out_l[i];
+            interleaved[i * 2 + 1] = out_r[i];
+        }
+        self.advance_clock(chunk);
+    }
+
+    fn advance_clock(&mut self, frames: usize) {
+        let ticks = ((frames as u64) * 960 * (self.milli_bpm as u64))
+            / ((self.host.sample_rate_hz as u64) * 60_000).max(1);
+        self.position_tick = self.position_tick.saturating_add(ticks);
+        self.block_counter = self.block_counter.saturating_add(1);
+    }
+}
+
 /// Minimal zero-allocation charm processor hosted by [`CharmHost`].
 pub trait HostedCharm {
     /// Updates charm complexity when the host changes quality tiers.
@@ -123,6 +432,16 @@ impl CharmHost {
             overlay_left: vec![0.0; max_block_frames],
             overlay_right: vec![0.0; max_block_frames],
         }
+    }
+
+    /// Builds a new host starting in disabled Original Mix passthrough (`wet_mix = 0.0`),
+    /// ramping smoothly up over 50 ms when [`CharmHost::set_enabled`] is turned on.
+    pub fn new_disabled(sample_rate_hz: u32, max_block_frames: usize) -> Self {
+        let mut host = Self::new(sample_rate_hz, max_block_frames);
+        host.enabled = false;
+        host.wet_mix = 0.0;
+        host.overlay_mix = 0.0;
+        host
     }
 
     /// Toggles the charm on or off; output ramps smoothly over 50 ms.
