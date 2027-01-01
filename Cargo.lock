@@ -149,7 +149,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "familiar-charm-abi"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/familiar-plugin-sdk?rev=15ae74c4b9aef4541cf6a5cdcea46429ab5e7281#15ae74c4b9aef4541cf6a5cdcea46429ab5e7281"
+source = "git+https://github.com/signalsandsorcery/familiar-plugin-sdk?rev=57127e654a7409d38e81a85dd3851c070613c371#57127e654a7409d38e81a85dd3851c070613c371"
 
 [[package]]
 name = "generator"
