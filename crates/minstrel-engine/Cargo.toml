@@ -24,6 +24,8 @@ runecraft-rt = "0.4.1"
 
 [dev-dependencies]
 aethergate-web.workspace = true
+runepact-container.workspace = true
 runecraft-rt = "0.4.1"
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
+scriptorium-flac.workspace = true
