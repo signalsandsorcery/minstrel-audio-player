@@ -582,7 +582,7 @@ pub fn open_arriving_song<R: ReadAt>(
         let (entry, frames) = join.unwrap_or((None, 0));
         joins.push(entry.unwrap_or(sounds.len()));
         if entry.is_none() {
-            // The seam of a song of one scene: the reader made it when it opened.
+            // The seam of a song of one scene, which the reader made when it opened, or a cut.
             let mut seam = vec![0.0; frames * 2];
             reader.read_join_frames(from, to, 0, &mut seam)?;
             let sound = empty(frames);
