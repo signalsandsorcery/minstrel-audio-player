@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use aethergate_web::WebRunner;
 use minstrel_engine::charm_host::{CharmMode, CharmRuntime};
-use minstrel_engine::song::{Ending, RATE as SONG_RATE, open_song};
+use minstrel_engine::song::{Ending, RATE as SONG_RATE, fresh_seed, open_song};
 use minstrel_engine::{AudioClip, MinstrelControls, MinstrelProcess, SegmentBank};
 use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
 use scriptorium_codec::qoa;
@@ -208,6 +208,24 @@ pub unsafe extern "C" fn start_sasplay_at_rate(
     loop_song: bool,
     sample_rate: u32,
 ) -> i32 {
+    // SAFETY: Caller upholds the same pointer validity contract.
+    unsafe { start_sasplay_seeded(ptr, len, loop_song, sample_rate, fresh_seed() as u32) }
+}
+
+/// As [`start_sasplay_at_rate`]. Where a song has several sounds between two scenes, `seed` decides which of them plays each
+/// time: give another one each time, for instance from `crypto.getRandomValues`. Without it the first playing after every
+/// load of the page is the same.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `ptr..ptr.add(len)` must be valid for immutable reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn start_sasplay_seeded(
+    ptr: *const u8,
+    len: usize,
+    loop_song: bool,
+    sample_rate: u32,
+    seed: u32,
+) -> i32 {
     if ptr.is_null() || len == 0 {
         return 0;
     }
@@ -231,7 +249,7 @@ pub unsafe extern "C" fn start_sasplay_at_rate(
         Ending::Stop
     };
     let controls = Arc::new(MinstrelControls::default());
-    let proc = song.start(ending, Arc::clone(&controls));
+    let proc = song.start_seeded(ending, Arc::clone(&controls), u64::from(seed));
     let runner = WebRunner::new(Box::new(proc), host_rate, 2, MAX_FRAMES as u32);
     let mut charm = CharmRuntime::new(host_rate, MAX_FRAMES);
     charm.set_pact(song.pact());

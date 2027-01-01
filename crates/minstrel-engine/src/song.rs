@@ -3,14 +3,17 @@
 //! sounds at every frame. This module copies samples.
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use runepact_reader::{ArtistPact, CallbackReadAt, Limits, RATE, ReadAt, ReadAtError, Refusal};
-use runepact_reader::{Clip, Code, Edge, SEAM_FRAMES, Seam, SeamScan, Song, StreamingSong};
+use runepact_reader::{
+    Clip, Code, Edge, SEAM_FRAMES, Seam, SeamScan, Song, StreamingJoin, StreamingSong,
+};
 use wayfinder::{
-    BridgeId, DirectorAction, FrameJoin, JoinDirector, JoinDirectorState, PlaceGraph, PlaceSpec,
-    SegmentRef, Step, ThemeId,
+    Alternates, BridgeId, DirectorAction, FrameJoin, JoinDirector, JoinDirectorState, PlaceGraph,
+    PlaceSpec, SegmentRef, Step, ThemeId,
 };
 
 use crate::{
@@ -126,20 +129,30 @@ fn playable(song: Arc<Song>, places: Vec<usize>, first: usize) -> Result<Playabl
     })
 }
 
+/// The edges of a join and which of the joins between them it is: 0 is the first, and its alternates follow.
+type Way = (Edge, Edge, usize);
+
 /// The song's joins as the director takes them, each clip stored once.
 struct Joins<'a> {
     song: &'a Song,
-    ids: BTreeMap<(Edge, Edge), BridgeId>,
+    ids: BTreeMap<Way, BridgeId>,
     clips: Vec<Clip>,
     offsets: Vec<i64>,
 }
 
 impl Joins<'_> {
     fn get(&mut self, from: Edge, to: Edge) -> Option<FrameJoin> {
-        let join = self.song.join(from, to)?;
+        self.numbered(from, to, 0)
+    }
+
+    fn numbered(&mut self, from: Edge, to: Edge, number: usize) -> Option<FrameJoin> {
+        let join = match number.checked_sub(1) {
+            None => self.song.join(from, to)?,
+            Some(other) => self.song.alternates(from, to).get(other)?,
+        };
         let frames = join.clip.frames() as u64;
         let clip = (frames > 0).then(|| {
-            let id = *self.ids.entry((from, to)).or_insert_with(|| {
+            let id = *self.ids.entry((from, to, number)).or_insert_with(|| {
                 self.clips.push(join.clip.clone());
                 self.offsets.push(join.enter_at as i64 - frames as i64);
                 BridgeId(self.clips.len() as u32 - 1)
@@ -208,10 +221,34 @@ fn graph(
     }
     let entrance = joins.get(None, Some(places[first]));
     let silence = song.final_silence_frames as u64;
-    PlaceGraph::new(theme(first), entrance, silence, specs, pairs).map_err(|error| Refusal {
+    let graph = PlaceGraph::new(theme(first), entrance, silence, specs, pairs);
+    let others = alternates(places, |from, to| {
+        let count = song.alternates(from, to).len();
+        let joins = (1..=count).filter_map(|number| joins.numbered(from, to, number));
+        joins.collect()
+    });
+    let graph = graph.and_then(|graph| graph.with_alternates(others));
+    graph.map_err(|error| Refusal {
         code: None,
         message: format!("the song's joins cannot be played: {error:?}"),
     })
+}
+
+/// A seed for one playing: another one each time. Nothing secret depends on it. A browser's WebAssembly has no chance of its
+/// own, and gets the same seeds after every load of the page: a web host gives its own.
+pub fn fresh_seed() -> u64 {
+    static PLAYINGS: AtomicU64 = AtomicU64::new(0);
+    RandomState::new().hash_one(PLAYINGS.fetch_add(1, Ordering::Relaxed))
+}
+
+/// How long a song lasts that nobody asks for anything.
+fn frames(mut director: JoinDirector) -> u64 {
+    let mut actions = Vec::new();
+    while let Some(change) = director.next_change() {
+        director.advance_to(change, &mut actions);
+        actions.clear();
+    }
+    director.snapshot().end_frame.unwrap_or(0)
 }
 
 fn theme(place: usize) -> ThemeId {
@@ -259,24 +296,38 @@ impl PlayableSong {
     }
 
     /// How many frames the song lasts with [`Ending::Stop`] when nobody asks for anything, its final silence included.
+    /// A song may have several sounds of different lengths between two scenes: this counts the first of them, and
+    /// [`PlayableSong::frames_seeded`] those that one playing has.
     pub fn frames(&self) -> u64 {
-        let mut director = JoinDirector::new(self.stop.clone());
-        let mut actions = Vec::new();
-        while let Some(change) = director.next_change() {
-            director.advance_to(change, &mut actions);
-            actions.clear();
-        }
-        director.snapshot().end_frame.unwrap_or(0)
+        // A graph without alternates is the one that was built before they were added.
+        let first = self.stop.clone().with_alternates(Vec::new());
+        first.map_or(0, |graph| frames(JoinDirector::new(graph)))
+    }
+
+    /// As [`PlayableSong::frames`], for what [`PlayableSong::start_seeded`] plays.
+    pub fn frames_seeded(&self, seed: u64) -> u64 {
+        frames(JoinDirector::with_seed(self.stop.clone(), seed))
     }
 
     /// A process that plays from the start, listening to `controls`. The audio is shared, so a new one is cheap. It
     /// expects a stream at [`RATE`].
+    ///
+    /// Where the song has several sounds between two scenes, another one plays each time, and every playing draws anew.
     pub fn start(&self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
+        self.start_seeded(ending, controls, fresh_seed())
+    }
+    /// As [`PlayableSong::start`]. The same `seed` always plays the same.
+    pub fn start_seeded(
+        &self,
+        ending: Ending,
+        controls: Arc<MinstrelControls>,
+        seed: u64,
+    ) -> MinstrelProcess {
         let graph = match ending {
             Ending::Stop => &self.stop,
             Ending::StartOver => &self.start_over,
         };
-        let mut director = JoinDirector::new(graph.clone());
+        let mut director = JoinDirector::with_seed(graph.clone(), seed);
         // The artist's Stay repeats its passage once in a visit.
         director.set_stay_limit(1);
         let tempos = self
@@ -304,7 +355,7 @@ impl PlayableSong {
 pub struct StreamingPlayableSong<R: ReadAt> {
     reader: StreamingSong<R>,
     places: Vec<usize>,
-    join_edges: Arc<[(Edge, Edge)]>,
+    join_edges: Arc<[Way]>,
     bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
     start_over: PlaceGraph,
@@ -398,29 +449,60 @@ fn playable_streaming<R: ReadAt>(
     })
 }
 
+/// The further joins of every pair of places. The same two scenes are one way, wherever the arrangement has them: what played
+/// there last does not play again at the next place.
+fn alternates(
+    places: &[usize],
+    mut of: impl FnMut(Edge, Edge) -> Vec<FrameJoin>,
+) -> Vec<Alternates> {
+    let mut all = Vec::new();
+    for (from, &leaves) in places.iter().enumerate() {
+        for (to, &enters) in places.iter().enumerate() {
+            let joins = if from == to {
+                Vec::new()
+            } else {
+                of(Some(leaves), Some(enters))
+            };
+            if !joins.is_empty() {
+                all.push(Alternates {
+                    from: theme(from),
+                    to: theme(to),
+                    way: (leaves * places.len() + enters) as u32,
+                    joins,
+                });
+            }
+        }
+    }
+    all
+}
+
 struct StreamingJoins<'a, R: ReadAt> {
     reader: &'a StreamingSong<R>,
     /// As [`open_loop`]. Until it is found, the scene meets itself in a fade: that leaves earlier than a cut, so nothing
     /// that is heard depends on which it is.
     open_loop: Option<usize>,
-    ids: BTreeMap<(Edge, Edge), BridgeId>,
-    edges: Vec<(Edge, Edge)>,
+    ids: BTreeMap<Way, BridgeId>,
+    edges: Vec<Way>,
     offsets: Vec<i64>,
 }
 
 impl<R: ReadAt> StreamingJoins<'_, R> {
     fn get(&mut self, from: Edge, to: Edge) -> Option<FrameJoin> {
-        let (frames, leave_at, enter_at) = match self.reader.join(from, to) {
+        self.numbered(from, to, 0)
+    }
+
+    fn numbered(&mut self, from: Edge, to: Edge, number: usize) -> Option<FrameJoin> {
+        let (frames, leave_at, enter_at) = match streaming_join(self.reader, (from, to, number)) {
             Some(join) => (join.frames, join.leave_at, join.enter_at),
-            None if from == to && from.is_some() && from == self.open_loop => {
+            None if from == to && number == 0 && from.is_some() && from == self.open_loop => {
                 let whole = self.reader.scenes()[from?].frames as usize;
                 (SEAM_FRAMES as u64, whole - SEAM_FRAMES, SEAM_FRAMES)
             }
             None => return None,
         };
         let clip = (frames > 0).then(|| {
-            let id = *self.ids.entry((from, to)).or_insert_with(|| {
-                self.edges.push((from, to));
+            let id = *self.ids.entry((from, to, number)).or_insert_with(|| {
+                self.edges.push((from, to, number));
                 self.offsets.push(enter_at as i64 - frames as i64);
                 BridgeId(self.edges.len() as u32 - 1)
             });
@@ -431,6 +513,16 @@ impl<R: ReadAt> StreamingJoins<'_, R> {
             clip,
             enter_frame: enter_at as u64,
         })
+    }
+}
+
+fn streaming_join<R: ReadAt>(
+    reader: &StreamingSong<R>,
+    (from, to, number): Way,
+) -> Option<&StreamingJoin> {
+    match number.checked_sub(1) {
+        None => reader.join(from, to),
+        Some(other) => reader.alternates(from, to).get(other),
     }
 }
 
@@ -487,7 +579,14 @@ fn streaming_graph<R: ReadAt>(
     }
     let entrance = joins.get(None, Some(places[first]));
     let silence = reader.final_silence_frames() as u64;
-    PlaceGraph::new(theme(first), entrance, silence, specs, pairs).map_err(|error| Refusal {
+    let graph = PlaceGraph::new(theme(first), entrance, silence, specs, pairs);
+    let others = alternates(places, |from, to| {
+        let count = reader.alternates(from, to).len();
+        let joins = (1..=count).filter_map(|number| joins.numbered(from, to, number));
+        joins.collect()
+    });
+    let graph = graph.and_then(|graph| graph.with_alternates(others));
+    graph.map_err(|error| Refusal {
         code: None,
         message: format!("the song's joins cannot be played: {error:?}"),
     })
@@ -502,11 +601,21 @@ impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
     /// Consumes this validated streaming song into a [`MinstrelProcess`] that streams decoded blocks through the
     /// bounded-RAM LRU cache during playback.
     pub fn into_process(self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
+        self.into_process_seeded(ending, controls, fresh_seed())
+    }
+
+    /// As [`StreamingPlayableSong::into_process`]. The same `seed` always plays the same.
+    pub fn into_process_seeded(
+        self,
+        ending: Ending,
+        controls: Arc<MinstrelControls>,
+        seed: u64,
+    ) -> MinstrelProcess {
         let graph = match ending {
             Ending::Stop => self.stop,
             Ending::StartOver => self.start_over,
         };
-        let mut director = JoinDirector::new(graph);
+        let mut director = JoinDirector::with_seed(graph, seed);
         director.set_stay_limit(1);
         let tempos = self
             .reader
@@ -560,6 +669,8 @@ struct Arrival {
     /// The scene that plays, or that the join leads to, and the scene after it.
     scene: AtomicU64,
     after: AtomicU64,
+    /// The sound of the join between those two that plays the next time.
+    join: AtomicU64,
     waits: AtomicBool,
     /// Frames of silence played because the sound was not there.
     waited: AtomicU64,
@@ -626,8 +737,6 @@ pub struct ArrivingSong {
 pub struct Loader<R> {
     reader: StreamingSong<R>,
     arrival: Arc<Arrival>,
-    /// The join of each pair of edges.
-    edges: Arc<[(Edge, Edge)]>,
     /// Every sound, in the order in which the arrangement comes to it; then the others.
     plan: Vec<usize>,
     scratch: Vec<f32>,
@@ -667,16 +776,15 @@ pub fn open_arriving_song<R: ReadAt>(
     let own = sounds.len();
     let open_loop = open_loop(&reader);
     let (mut joins, mut looping) = (Vec::new(), None);
-    for &(from, to) in song.join_edges.iter() {
-        if from == to && from.is_some() && from == open_loop {
+    for &(from, to, number) in song.join_edges.iter() {
+        if from == to && number == 0 && from.is_some() && from == open_loop {
             looping = Some(BridgeId(joins.len() as u32));
             joins.push(sounds.len());
             sounds.push(empty(SEAM_FRAMES));
             continue;
         }
-        let join = reader
-            .join(from, to)
-            .map(|j| (j.entry_index, j.frames as usize));
+        let join = streaming_join(&reader, (from, to, number));
+        let join = join.map(|j| (j.entry_index, j.frames as usize));
         let (entry, frames) = join.unwrap_or((None, 0));
         joins.push(entry.unwrap_or(sounds.len()));
         if entry.is_none() {
@@ -698,6 +806,7 @@ pub fn open_arriving_song<R: ReadAt>(
         now: AtomicU64::new(NONE),
         scene: AtomicU64::new(NONE),
         after: AtomicU64::new(NONE),
+        join: AtomicU64::new(NONE),
         waits: AtomicBool::new(false),
         waited: AtomicU64::new(0),
         repeats: AtomicBool::new(false),
@@ -720,7 +829,7 @@ pub fn open_arriving_song<R: ReadAt>(
     let mut plan = Vec::new();
     let mut before = None;
     for &scene in reader.order() {
-        let join = (song.join_edges.iter()).position(|e| *e == (before, Some(scene)));
+        let join = (song.join_edges.iter()).position(|e| *e == (before, Some(scene), 0));
         plan.extend(join.map(|j| arrival.joins[j]));
         plan.push(arrival.scenes[scene]);
         before = Some(scene);
@@ -741,7 +850,6 @@ pub fn open_arriving_song<R: ReadAt>(
     let loader = Loader {
         reader,
         arrival,
-        edges: song.join_edges,
         plan,
         scratch: vec![0.0; BLOCK * 2],
         scan,
@@ -832,15 +940,26 @@ impl ArrivingSong {
 
     /// As [`PlayableSong::start`].
     pub fn start(&self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
+        self.start_seeded(ending, controls, fresh_seed())
+    }
+
+    /// As [`PlayableSong::start_seeded`].
+    pub fn start_seeded(
+        &self,
+        ending: Ending,
+        controls: Arc<MinstrelControls>,
+        seed: u64,
+    ) -> MinstrelProcess {
         let graph = match ending {
             Ending::Stop => &self.stop,
             Ending::StartOver => &self.start_over,
         };
-        let mut director = JoinDirector::new(graph.clone());
+        let mut director = JoinDirector::with_seed(graph.clone(), seed);
         director.set_stay_limit(1);
         self.arrival.now.store(NONE, Ordering::Relaxed);
         self.arrival.scene.store(NONE, Ordering::Relaxed);
         self.arrival.after.store(NONE, Ordering::Relaxed);
+        self.arrival.join.store(NONE, Ordering::Relaxed);
         self.arrival.waits.store(false, Ordering::Relaxed);
         self.arrival.repeats.store(false, Ordering::Relaxed);
         let tempos = self
@@ -938,11 +1057,8 @@ impl<R: ReadAt> Loader<R> {
                 return Some(found);
             }
         }
-        if after.is_some() {
-            let join = self.edges.iter().position(|e| *e == (scene, after));
-            if let Some(found) = join.and_then(|j| whole(all.joins[j])) {
-                return Some(found);
-            }
+        if let Some(found) = read(&all.join).and_then(|join| whole(join as usize)) {
+            return Some(found);
         }
         let from = after.or(scene).map(|s| all.scenes[s]);
         let from = self.plan.iter().position(|s| Some(*s) == from).unwrap_or(0);
@@ -953,7 +1069,7 @@ impl<R: ReadAt> Loader<R> {
 
 trait StreamingBacking: Send {
     fn read_scene_stereo(&mut self, scene_idx: usize, start_frame: u64, out: &mut [f32]);
-    fn read_join_stereo(&mut self, from: Edge, to: Edge, start_frame: u64, out: &mut [f32]);
+    fn read_join_stereo(&mut self, join: Way, start_frame: u64, out: &mut [f32]);
 }
 
 impl<R: ReadAt + Send> StreamingBacking for StreamingSong<R> {
@@ -968,10 +1084,14 @@ impl<R: ReadAt + Send> StreamingBacking for StreamingSong<R> {
         }
     }
 
-    fn read_join_stereo(&mut self, from: Edge, to: Edge, start_frame: u64, out: &mut [f32]) {
+    fn read_join_stereo(&mut self, (from, to, number): Way, start_frame: u64, out: &mut [f32]) {
         let frames = out.len() / 2;
         out.fill(0.0);
-        if let Ok(read) = self.read_join_frames(from, to, start_frame, out)
+        let read = match number.checked_sub(1) {
+            None => self.read_join_frames(from, to, start_frame, out),
+            Some(other) => self.read_alternate_frames(from, to, other, start_frame, out),
+        };
+        if let Ok(read) = read
             && read < frames
         {
             out[read * 2..].fill(0.0);
@@ -986,7 +1106,7 @@ enum SongBacking {
     },
     Streaming {
         reader: Box<dyn StreamingBacking>,
-        join_edges: Arc<[(Edge, Edge)]>,
+        join_edges: Arc<[Way]>,
         scratch: Vec<f32>,
     },
     Arriving(Arc<Arrival>),
@@ -1178,7 +1298,7 @@ impl SongPlayer {
         };
         let sound = |place: ThemeId| arrival.scenes[self.scenes[place.0 as usize]];
         let (join, next) = match now.pending_theme {
-            Some(next) => (graph.join(place, next), graph.place(next)),
+            Some(next) => (self.director.next_join(place, next), graph.place(next)),
             None if now.pending_end => (spec.end, None),
             None => (Some(spec.seam), Some(spec)),
         };
@@ -1453,8 +1573,8 @@ impl SongPlayer {
                                     );
                                 }
                                 SegmentRef::Bridge(join) => {
-                                    let (from, to) = join_edges[join.0 as usize];
-                                    reader.read_join_stereo(from, to, (*at + copied) as u64, slice);
+                                    let join = join_edges[join.0 as usize];
+                                    reader.read_join_stereo(join, (*at + copied) as u64, slice);
                                 }
                             }
                             for f in 0..step {
@@ -1495,9 +1615,23 @@ impl SongPlayer {
         let state = self.director.snapshot();
         if let SongBacking::Arriving(arrival) = &self.backing {
             let scene = |place: ThemeId| self.scenes[place.0 as usize] as u64;
-            let after = state.pending_theme.map_or(NONE, scene);
             (arrival.scene).store(scene(state.current_theme), Ordering::Relaxed);
-            arrival.after.store(after, Ordering::Relaxed);
+            // While a join plays nothing is pending yet, and what will be is known.
+            let place = self.director.graph().place(state.current_theme);
+            let own = match (state.active, place.map(|place| place.next)) {
+                (SegmentRef::Bridge(_), Some(Step::To(to))) => Some(to),
+                _ => None,
+            };
+            let to = state.pending_theme.or(own);
+            arrival
+                .after
+                .store(to.map_or(NONE, scene), Ordering::Relaxed);
+            let next = |to| self.director.next_join(state.current_theme, to);
+            let join = to.and_then(next).and_then(|join| join.clip);
+            let sound = |(clip, _): (BridgeId, u64)| arrival.joins[clip.0 as usize] as u64;
+            arrival
+                .join
+                .store(join.map_or(NONE, sound), Ordering::Relaxed);
             let waits = self.waiting && self.again.is_none();
             arrival.waits.store(waits, Ordering::Relaxed);
         }

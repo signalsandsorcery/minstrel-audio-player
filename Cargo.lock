@@ -529,7 +529,7 @@ dependencies = [
 [[package]]
 name = "runepact"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
 dependencies = [
  "serde",
  "serde_json",
@@ -538,7 +538,7 @@ dependencies = [
 [[package]]
 name = "runepact-container"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
 dependencies = [
  "runepact-core",
  "serde_json",
@@ -548,7 +548,7 @@ dependencies = [
 [[package]]
 name = "runepact-core"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
 dependencies = [
  "serde",
  "serde_json",
@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "runepact-reader"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
 dependencies = [
  "runepact-container",
  "runepact-core",
@@ -570,7 +570,7 @@ dependencies = [
 [[package]]
 name = "runepact-writer"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
 dependencies = [
  "runepact-reader",
  "scriptorium-codec",
@@ -907,7 +907,7 @@ dependencies = [
 [[package]]
 name = "wayfinder"
 version = "0.2.0"
-source = "git+https://github.com/signalsandsorcery/wayfinder-interactive-music?rev=0a7ed9d0f6f8f9bed65421e5e1ec63fea56130d6#0a7ed9d0f6f8f9bed65421e5e1ec63fea56130d6"
+source = "git+https://github.com/signalsandsorcery/wayfinder-interactive-music?rev=595d57070671b8123465dc8d3ed1c1b7af613ae8#595d57070671b8123465dc8d3ed1c1b7af613ae8"
 dependencies = [
  "orrery-time",
 ]

@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use minstrel_engine::song::{self, ArtistPact, Ending, Refusal, open_song};
+use minstrel_engine::song::{self, ArtistPact, Ending, Refusal, fresh_seed, open_song};
 use minstrel_engine::{MinstrelControls, PlayerError, SasplayBundle};
 
 #[cfg(feature = "prototype-songs")]
@@ -145,13 +145,14 @@ fn prepare_song(body: Vec<u8>, ending: Ending) -> Result<PreparedSong, OpenError
     let theme_ids =
         scenes.filter_map(|(at, scene)| Some((scene.id.clone(), song.theme_of_scene(at)?)));
     let controls = Arc::new(MinstrelControls::default());
+    let seed = fresh_seed();
     Ok(PreparedSong {
         bundle: SasplayBundle {
             theme_ids: theme_ids.collect(),
-            process: song.start(ending, Arc::clone(&controls)),
+            process: song.start_seeded(ending, Arc::clone(&controls), seed),
         },
         controls,
-        frames: (ending == Ending::Stop).then(|| song.frames()),
+        frames: (ending == Ending::Stop).then(|| song.frames_seeded(seed)),
         pact: song.pact().clone(),
     })
 }

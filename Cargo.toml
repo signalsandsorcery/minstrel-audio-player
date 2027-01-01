@@ -19,10 +19,10 @@ cantrips = { git = "https://github.com/signalsandsorcery/cantrips-audio-dsp", re
 familiar-charm-abi = { git = "https://github.com/signalsandsorcery/familiar-plugin-sdk", rev = "c280d8b9232fa448d5797eb417c8976fc0734f2a" }
 orrery-time = "0.4.1"
 procession = { git = "https://github.com/signalsandsorcery/procession-timeline-engine", rev = "0b411bfd99636c452bf22b3fb7ba4255443b9d4c" }
-runepact = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "1f97be4b7ba792237d3e3e237c9750c883f2f154" }
-runepact-container = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "1f97be4b7ba792237d3e3e237c9750c883f2f154" }
-runepact-reader = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "1f97be4b7ba792237d3e3e237c9750c883f2f154" }
-runepact-writer = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "1f97be4b7ba792237d3e3e237c9750c883f2f154" }
+runepact = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "791294f91305229aa7edd3a41fdaf47a99b99d37" }
+runepact-container = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "791294f91305229aa7edd3a41fdaf47a99b99d37" }
+runepact-reader = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "791294f91305229aa7edd3a41fdaf47a99b99d37" }
+runepact-writer = { git = "https://github.com/signalsandsorcery/runepact-contract", rev = "791294f91305229aa7edd3a41fdaf47a99b99d37" }
 scriptorium-codec = { git = "https://github.com/signalsandsorcery/scriptorium-audio-media", rev = "ab687901b071626e011eb9b16ba2fa3b642a5c0c", features = ["flac"] }
 scriptorium-flac = { git = "https://github.com/signalsandsorcery/scriptorium-audio-media", rev = "ab687901b071626e011eb9b16ba2fa3b642a5c0c" }
-wayfinder = { git = "https://github.com/signalsandsorcery/wayfinder-interactive-music", rev = "0a7ed9d0f6f8f9bed65421e5e1ec63fea56130d6" }
+wayfinder = { git = "https://github.com/signalsandsorcery/wayfinder-interactive-music", rev = "595d57070671b8123465dc8d3ed1c1b7af613ae8" }
