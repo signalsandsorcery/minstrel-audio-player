@@ -42,6 +42,20 @@ fn a_song_opens_and_plays_on_the_device() {
         "{seconds} s played in {real} s"
     );
     assert!(controls.current_theme().is_some());
+    // What is heard lies behind what was rendered by the way to the speaker, and moves with the time.
+    let first = controls.presentation();
+    std::thread::sleep(Duration::from_secs(1));
+    let second = controls.presentation();
+    assert!(first.latency_known && second.latency_known);
+    let behind = (second.rendered_frames - second.audible_frame) as f64 / f64::from(RATE);
+    assert!((0.005..1.0).contains(&behind), "heard {behind} s late");
+    let heard_ns = second.presentation_time_ns - first.presentation_time_ns;
+    let passed_ns = second.host_ns - first.host_ns;
+    assert!(
+        heard_ns.abs_diff(passed_ns) < 200_000_000,
+        "{heard_ns} ns heard in {passed_ns} ns"
+    );
+    println!("heard {behind:.3} s behind, {heard_ns} ns of it in {passed_ns} ns");
     println!(
         "opened in {opened:?}, stream after {started:?}, {seconds:.2} s played in {real:.2} s, {} calls, peak {} KiB",
         heard.callbacks,

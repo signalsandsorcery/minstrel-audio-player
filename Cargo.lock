@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "aethergate"
 version = "0.2.0"
-source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=a564e3228f03c63efacfd2393a0d56eccfda122f#a564e3228f03c63efacfd2393a0d56eccfda122f"
+source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=0da6a96c4136ba3ca136e1bd20282afc2b2dc8a8#0da6a96c4136ba3ca136e1bd20282afc2b2dc8a8"
 dependencies = [
  "runecraft-core",
 ]
@@ -13,7 +13,7 @@ dependencies = [
 [[package]]
 name = "aethergate-android"
 version = "0.2.0"
-source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=a564e3228f03c63efacfd2393a0d56eccfda122f#a564e3228f03c63efacfd2393a0d56eccfda122f"
+source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=0da6a96c4136ba3ca136e1bd20282afc2b2dc8a8#0da6a96c4136ba3ca136e1bd20282afc2b2dc8a8"
 dependencies = [
  "aethergate",
  "ndk-sys",
@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "aethergate-web"
 version = "0.2.0"
-source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=a564e3228f03c63efacfd2393a0d56eccfda122f#a564e3228f03c63efacfd2393a0d56eccfda122f"
+source = "git+https://github.com/signalsandsorcery/aethergate-audio-platform?rev=0da6a96c4136ba3ca136e1bd20282afc2b2dc8a8#0da6a96c4136ba3ca136e1bd20282afc2b2dc8a8"
 dependencies = [
  "aethergate",
 ]
