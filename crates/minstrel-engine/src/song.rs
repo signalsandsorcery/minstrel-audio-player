@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use runepact_reader::{CallbackReadAt, Limits, RATE, ReadAt, ReadAtError, Refusal};
-use runepact_reader::{Clip, Code, Edge, Song, StreamingSong};
+use runepact_reader::{Clip, Code, Edge, SEAM_FRAMES, Seam, SeamScan, Song, StreamingSong};
 use wayfinder::{
     BridgeId, DirectorAction, FrameJoin, JoinDirector, JoinDirectorState, PlaceGraph, PlaceSpec,
     SegmentRef, Step, ThemeId,
@@ -321,7 +321,10 @@ pub fn open_streaming_song_with<R: ReadAt>(
     cache_budget_bytes: usize,
     limits: &Limits,
 ) -> Result<StreamingPlayableSong<R>, Refusal> {
-    open_streaming_impl(source, cache_budget_bytes, limits, false)
+    let budget = budget(cache_budget_bytes);
+    playable_streaming(runepact_reader::open_streaming_with(
+        source, budget, limits,
+    )?)
 }
 
 /// Opens a song that is still arriving: its directory and manifest are read and checked now, and each piece of its sound when
@@ -333,25 +336,31 @@ pub fn open_arriving_song_with<R: ReadAt>(
     cache_budget_bytes: usize,
     limits: &Limits,
 ) -> Result<StreamingPlayableSong<R>, Refusal> {
-    open_streaming_impl(source, cache_budget_bytes, limits, true)
+    let budget = budget(cache_budget_bytes);
+    playable_streaming(runepact_reader::open_streaming_lazy_with(
+        source, budget, limits,
+    )?)
 }
 
-fn open_streaming_impl<R: ReadAt>(
-    source: R,
-    cache_budget_bytes: usize,
-    limits: &Limits,
-    arriving: bool,
-) -> Result<StreamingPlayableSong<R>, Refusal> {
-    let budget = if cache_budget_bytes == 0 {
+fn budget(cache_budget_bytes: usize) -> usize {
+    if cache_budget_bytes == 0 {
         DEFAULT_STREAM_CACHE_BYTES
     } else {
         cache_budget_bytes.max(64 * 1024)
-    };
-    let reader = if arriving {
-        runepact_reader::open_streaming_lazy_with(source, budget, limits)?
-    } else {
-        runepact_reader::open_streaming_with(source, budget, limits)?
-    };
+    }
+}
+
+/// The scene whose loop the reader has left out, in a song of one scene: [`Loader`] finds it. Only one that may be a fade is
+/// left out.
+fn open_loop<R: ReadAt>(reader: &StreamingSong<R>) -> Option<usize> {
+    let &[only] = reader.order() else { return None };
+    let left_out = reader.join(Some(only), Some(only)).is_none();
+    (left_out && reader.scenes()[only].frames >= 2 * SEAM_FRAMES as u64).then_some(only)
+}
+
+fn playable_streaming<R: ReadAt>(
+    reader: StreamingSong<R>,
+) -> Result<StreamingPlayableSong<R>, Refusal> {
     let steps = reader.order().len();
     if steps > MOST_STEPS {
         return Err(Refusal {
@@ -365,6 +374,7 @@ fn open_streaming_impl<R: ReadAt>(
     let places: Vec<usize> = reader.order().iter().copied().chain(left_out).collect();
     let mut joins = StreamingJoins {
         reader: &reader,
+        open_loop: open_loop(&reader),
         ids: BTreeMap::new(),
         edges: Vec::new(),
         offsets: Vec::new(),
@@ -385,6 +395,9 @@ fn open_streaming_impl<R: ReadAt>(
 
 struct StreamingJoins<'a, R: ReadAt> {
     reader: &'a StreamingSong<R>,
+    /// As [`open_loop`]. Until it is found, the scene meets itself in a fade: that leaves earlier than a cut, so nothing
+    /// that is heard depends on which it is.
+    open_loop: Option<usize>,
     ids: BTreeMap<(Edge, Edge), BridgeId>,
     edges: Vec<(Edge, Edge)>,
     offsets: Vec<i64>,
@@ -392,20 +405,26 @@ struct StreamingJoins<'a, R: ReadAt> {
 
 impl<R: ReadAt> StreamingJoins<'_, R> {
     fn get(&mut self, from: Edge, to: Edge) -> Option<FrameJoin> {
-        let join = self.reader.join(from, to)?;
-        let frames = join.frames;
+        let (frames, leave_at, enter_at) = match self.reader.join(from, to) {
+            Some(join) => (join.frames, join.leave_at, join.enter_at),
+            None if from == to && from.is_some() && from == self.open_loop => {
+                let whole = self.reader.scenes()[from?].frames as usize;
+                (SEAM_FRAMES as u64, whole - SEAM_FRAMES, SEAM_FRAMES)
+            }
+            None => return None,
+        };
         let clip = (frames > 0).then(|| {
             let id = *self.ids.entry((from, to)).or_insert_with(|| {
                 self.edges.push((from, to));
-                self.offsets.push(join.enter_at as i64 - frames as i64);
+                self.offsets.push(enter_at as i64 - frames as i64);
                 BridgeId(self.edges.len() as u32 - 1)
             });
             (id, frames)
         });
         Some(FrameJoin {
-            leave_frame: join.leave_at as u64,
+            leave_frame: leave_at as u64,
             clip,
-            enter_frame: join.enter_at as u64,
+            enter_frame: enter_at as u64,
         })
     }
 }
@@ -540,6 +559,12 @@ struct Arrival {
     /// Frames in which the song did not go on: silence and such repeats.
     stood: AtomicU64,
     loaded: AtomicU64,
+    /// The song's own sounds come first. Behind them are those that were made from them.
+    own: usize,
+    /// The join of a song's one scene to itself, where that depends on all of its sound.
+    looping: Option<BridgeId>,
+    /// Whether that scene simply starts again after its last frame, once it is known. If not, the join's fade is there.
+    cuts: OnceLock<bool>,
 }
 
 impl Arrival {
@@ -547,6 +572,14 @@ impl Arrival {
     fn ready(&self, sound: usize, at: usize) -> Option<&[[i16; 2]]> {
         let block = self.sounds[sound].blocks.get(at / BLOCK)?.get()?;
         block.get(at % BLOCK..)
+    }
+
+    /// The song stands still because something has not arrived: this is silence.
+    fn silence(&self, left: &mut [f32], right: &mut [f32]) {
+        self.waited.fetch_add(left.len() as u64, Ordering::Relaxed);
+        self.stood.fetch_add(left.len() as u64, Ordering::Relaxed);
+        left.fill(0.0);
+        right.fill(0.0);
     }
 }
 
@@ -559,7 +592,9 @@ impl Arrival {
 /// speeds: since the start, and in the last 2 seconds. Until then the passage plays again, and each time it ends the song looks
 /// once more. That uses up no Stay and changes no request; the song itself stands still at the passage's end. Anywhere else, and
 /// where a line gets slower just before the song goes on or after it, the song never makes up a loop: where the
-/// sound is not there yet it plays silence, the song stands still, and it goes on at the very next frame. All of the decoded song is kept, as an opened [`PlayableSong`] is.
+/// sound is not there yet it plays silence, the song stands still, and it goes on at the very next frame. How a song of one
+/// scene meets itself depends on all of that scene; if it is not known in time, the song stands still there too. All of the
+/// decoded song is kept, as an opened [`PlayableSong`] is.
 #[derive(Debug)]
 pub struct ArrivingSong {
     arrival: Arc<Arrival>,
@@ -585,6 +620,17 @@ pub struct Loader<R> {
     /// Every sound, in the order in which the arrangement comes to it; then the others.
     plan: Vec<usize>,
     scratch: Vec<f32>,
+    /// Looks for the loop of a song's one scene, while that is not known.
+    scan: Option<LoopScan>,
+}
+
+#[derive(Debug)]
+struct LoopScan {
+    seam: SeamScan,
+    /// The scene's sound, its next block to look at, and the sound of the fade.
+    scene: usize,
+    block: usize,
+    fade: usize,
 }
 
 /// Opens a song that is still arriving. This reads its directory and manifest from `source`, and no sound yet.
@@ -593,7 +639,11 @@ pub fn open_arriving_song<R: ReadAt>(
     limits: &Limits,
 ) -> Result<(ArrivingSong, Loader<R>), Refusal> {
     // The blocks are kept here, so the reader needs no cache beyond the block in hand.
-    let song = open_streaming_impl(source, 64 * 1024, limits, true)?;
+    let song = playable_streaming(runepact_reader::open_streaming_unlooped_with(
+        source,
+        64 * 1024,
+        limits,
+    )?)?;
     let mut reader = song.reader;
     let empty = |frames: usize| Sound {
         frames,
@@ -603,15 +653,23 @@ pub fn open_arriving_song<R: ReadAt>(
     };
     let entries = reader.entries().iter();
     let mut sounds: Vec<Sound> = entries.map(|e| empty(e.frames as usize)).collect();
-    let mut joins = Vec::new();
+    let own = sounds.len();
+    let open_loop = open_loop(&reader);
+    let (mut joins, mut looping) = (Vec::new(), None);
     for &(from, to) in song.join_edges.iter() {
+        if from == to && from.is_some() && from == open_loop {
+            looping = Some(BridgeId(joins.len() as u32));
+            joins.push(sounds.len());
+            sounds.push(empty(SEAM_FRAMES));
+            continue;
+        }
         let join = reader
             .join(from, to)
             .map(|j| (j.entry_index, j.frames as usize));
         let (entry, frames) = join.unwrap_or((None, 0));
         joins.push(entry.unwrap_or(sounds.len()));
         if entry.is_none() {
-            // The seam of a song of one scene, which the reader made when it opened, or a cut.
+            // The seam of a scene, which the reader made when it opened.
             let mut seam = vec![0.0; frames * 2];
             reader.read_join_frames(from, to, 0, &mut seam)?;
             let sound = empty(frames);
@@ -635,6 +693,18 @@ pub fn open_arriving_song<R: ReadAt>(
         repeated: AtomicU64::new(0),
         stood: AtomicU64::new(0),
         loaded: AtomicU64::new(0),
+        own,
+        looping,
+        cuts: OnceLock::new(),
+    });
+    let scan = open_loop.zip(looping).map(|(only, looping)| {
+        let (scene, fade) = (arrival.scenes[only], arrival.joins[looping.0 as usize]);
+        LoopScan {
+            seam: SeamScan::new(arrival.sounds[scene].frames),
+            scene,
+            block: 0,
+            fade,
+        }
     });
     let mut plan = Vec::new();
     let mut before = None;
@@ -662,6 +732,7 @@ pub fn open_arriving_song<R: ReadAt>(
         edges: song.join_edges,
         plan,
         scratch: vec![0.0; BLOCK * 2],
+        scan,
     };
     Ok((arriving, loader))
 }
@@ -710,7 +781,10 @@ impl ArrivingSong {
 
     /// Frames of sound that are here, and all there are.
     pub fn loaded(&self) -> (u64, u64) {
-        let all = self.arrival.sounds.iter().map(|s| s.frames as u64).sum();
+        let all = self.arrival.sounds[..self.arrival.own]
+            .iter()
+            .map(|s| s.frames as u64)
+            .sum();
         (self.arrival.loaded.load(Ordering::Relaxed), all)
     }
 
@@ -790,7 +864,35 @@ impl<R: ReadAt> Loader<R> {
         self.arrival
             .loaded
             .fetch_add(frames as u64, Ordering::Relaxed);
+        self.find_loop();
         Ok(true)
+    }
+
+    /// Looks at the blocks of a song's one scene in their order, as far as they are here. After the last it says how the
+    /// scene meets itself.
+    fn find_loop(&mut self) {
+        let Some(mut scan) = self.scan.take() else {
+            return;
+        };
+        let blocks = &self.arrival.sounds[scan.scene].blocks;
+        while let Some(block) = blocks.get(scan.block) {
+            let Some(block) = block.get() else {
+                self.scan = Some(scan);
+                return;
+            };
+            scan.seam.add(block);
+            scan.block += 1;
+        }
+        let fade = match scan.seam.finish() {
+            Some(Seam::Fade(fade)) => Some(fade),
+            _ => None,
+        };
+        // The fade is one block, and there before the audio thread learns of it.
+        let cuts = fade.is_none();
+        if let (Some(fade), Some(block)) = (fade, self.arrival.sounds[scan.fade].blocks.first()) {
+            let _ = block.set(fade);
+        }
+        let _ = self.arrival.cuts.set(cuts);
     }
 
     /// The source, to ask how it goes.
@@ -803,7 +905,7 @@ impl<R: ReadAt> Loader<R> {
     fn choose(&self) -> Option<(usize, usize)> {
         let all = &self.arrival;
         let missing = |sound: usize, from: usize| {
-            let blocks = all.sounds[sound].blocks.iter().enumerate();
+            let blocks = all.sounds[..all.own].get(sound)?.blocks.iter().enumerate();
             (blocks.skip(from).find(|(_, b)| b.get().is_none())).map(|(b, _)| (sound, b))
         };
         let whole = |sound: usize| missing(sound, 0);
@@ -903,6 +1005,12 @@ pub(crate) struct SongPlayer {
     went_on: bool,
     /// How fast the song arrives.
     pace: Pace,
+    /// The song's one scene, while it is not known here how it meets itself.
+    open_loop: Option<ThemeId>,
+    /// The song stands still where its scene meets itself, until that is known.
+    at_loop: bool,
+    /// The last jump went over that point. It is made again when it is known.
+    jump: bool,
 }
 
 /// How fast a song arrives, in frames that came per frame that was rendered.
@@ -968,6 +1076,10 @@ impl SongPlayer {
         director: JoinDirector,
     ) -> Self {
         let theme = director.snapshot().current_theme;
+        let open_loop = match &backing {
+            SongBacking::Arriving(arrival) => arrival.looping.map(|_| theme),
+            _ => None,
+        };
         Self {
             backing,
             scenes,
@@ -984,6 +1096,9 @@ impl SongPlayer {
             run: 0,
             went_on: false,
             pace: Pace::default(),
+            open_loop,
+            at_loop: false,
+            jump: false,
         }
     }
 
@@ -1050,6 +1165,7 @@ impl SongPlayer {
             None if now.pending_end => (spec.end, None),
             None => (Some(spec.seam), Some(spec)),
         };
+        // A loop that is not known yet counts as its fade: that is there once all of the scene is.
         let leave = join.map_or(spec.frames, |join| join.leave_frame);
         let clip = join.and_then(|join| join.clip);
         let clip = clip.map(|(clip, frames)| (arrival.joins[clip.0 as usize], 0..frames));
@@ -1151,10 +1267,51 @@ impl SongPlayer {
         self.again = None;
         self.run = 0;
         self.went_on = false;
+        self.at_loop = false;
     }
 
-    /// Takes every change due at the frame that is rendered next.
+    /// Takes what the loader has found about the loop of the song's one scene. Until then the director has the fade, which
+    /// leaves before a cut does.
+    fn learn_loop(&mut self) {
+        let (Some(place), SongBacking::Arriving(arrival)) = (self.open_loop, &self.backing) else {
+            return;
+        };
+        let Some(&cuts) = arrival.cuts.get() else {
+            return;
+        };
+        self.open_loop = None;
+        let jump = std::mem::take(&mut self.jump);
+        let frames = self.director.graph().place(place).map(|spec| spec.frames);
+        let Some(frames) = frames.filter(|_| cuts) else {
+            return;
+        };
+        let cut = FrameJoin::cut(frames, 0);
+        if jump || self.director.set_seam(place, cut).is_err() {
+            // The director is behind a loop that it has made up: once more from the start.
+            self.actions.clear();
+            self.director.seek(0, &mut self.actions);
+            let _ = self.director.set_seam(place, cut);
+            self.jump_to(self.frame);
+        }
+    }
+
+    /// Whether the song's one scene meets itself at this frame, or is in the fade that it may have there.
+    fn meets_itself(&self) -> bool {
+        let fade = match &self.backing {
+            SongBacking::Arriving(arrival) => arrival.looping.map(SegmentRef::Bridge),
+            _ => None,
+        };
+        self.director.next_seam().is_some_and(|at| at <= self.frame)
+            || Some(self.director.snapshot().active) == fade
+    }
+
+    /// Takes every change due at the frame that is rendered next. At a loop that is not known yet it takes none.
     fn change(&mut self) {
+        self.learn_loop();
+        self.at_loop = self.open_loop.is_some() && (self.jump || self.meets_itself());
+        if self.at_loop {
+            return;
+        }
         self.director.advance_to(self.frame, &mut self.actions);
         for action in self.actions.drain(..) {
             match action {
@@ -1190,18 +1347,24 @@ impl SongPlayer {
         // What happens at this block's first frame is committed; from the next frame on, a request can change it.
         self.change();
         let now = self.frame;
-        let asked = controls.pending_theme.swap(u32::MAX, Ordering::AcqRel);
-        let mut scene = (asked != u32::MAX)
-            .then(|| SceneCode::from_answer(self.director.request(ThemeId(asked), now)));
-        if controls.finish.swap(false, Ordering::AcqRel) {
-            scene = Some(SceneCode::from_answer(self.director.finish(now)));
+        let (mut stay, mut scene) = (None, None);
+        // At a loop that is not known nobody can say whether a request is in time: it is answered when the song goes on.
+        if !self.at_loop {
+            let asked = controls.pending_theme.swap(u32::MAX, Ordering::AcqRel);
+            if asked != u32::MAX {
+                let answer = self.director.request(ThemeId(asked), now);
+                scene = Some(SceneCode::from_answer(answer));
+            }
+            if controls.finish.swap(false, Ordering::AcqRel) {
+                scene = Some(SceneCode::from_answer(self.director.finish(now)));
+            }
+            // After the scene request, so that a Stay asked for in the same block takes it back.
+            stay = match controls.stay_command.swap(STAY_NONE, Ordering::AcqRel) {
+                STAY_NONE => None,
+                STAY_REQUEST => Some(StayCode::from_stay(self.director.stay(now))),
+                _ => Some(StayCode::from_withdrawal(self.director.withdraw_stay(now))),
+            };
         }
-        // After the scene request, so that a Stay asked for in the same block takes it back.
-        let stay = match controls.stay_command.swap(STAY_NONE, Ordering::AcqRel) {
-            STAY_NONE => None,
-            STAY_REQUEST => Some(StayCode::from_stay(self.director.stay(now))),
-            _ => Some(StayCode::from_withdrawal(self.director.withdraw_stay(now))),
-        };
 
         let mut done = 0;
         while done < left.len() {
@@ -1213,6 +1376,14 @@ impl SongPlayer {
                 self.waiting = true;
                 done += again;
                 continue;
+            }
+            if let SongBacking::Arriving(arrival) = &self.backing
+                && self.at_loop
+            {
+                arrival.silence(&mut left[done..], &mut right[done..]);
+                self.waiting = true;
+                self.run = 0;
+                break;
             }
             self.waiting = false;
             let change = self.director.next_change().unwrap_or(u64::MAX);
@@ -1286,16 +1457,11 @@ impl SongPlayer {
                         };
                         let block = ((sound as u64) << 32) | (*at / BLOCK) as u64;
                         arrival.now.store(block, Ordering::Relaxed);
-                        let ready = arrival.ready(sound, *at);
-                        arrival.waits.store(ready.is_none(), Ordering::Relaxed);
-                        let Some(frames) = ready else {
+                        let Some(frames) = arrival.ready(sound, *at) else {
                             // The song stands still: the rest of the call is silence, and nothing below moves.
-                            arrival.waited.fetch_add(room, Ordering::Relaxed);
-                            arrival.stood.fetch_add(room, Ordering::Relaxed);
+                            arrival.silence(&mut left[done..], &mut right[done..]);
                             self.waiting = true;
                             self.run = 0;
-                            left[done..].fill(0.0);
-                            right[done..].fill(0.0);
                             break;
                         };
                         count = count.min(frames.len());
@@ -1315,6 +1481,8 @@ impl SongPlayer {
             let after = state.pending_theme.map_or(NONE, scene);
             (arrival.scene).store(scene(state.current_theme), Ordering::Relaxed);
             arrival.after.store(after, Ordering::Relaxed);
+            let waits = self.waiting && self.again.is_none();
+            arrival.waits.store(waits, Ordering::Relaxed);
         }
         controls.publish(
             stay,
@@ -1328,9 +1496,16 @@ impl SongPlayer {
         }
     }
 
-    pub(crate) fn seek(&mut self, target_frame: u64, controls: &MinstrelControls) {
+    /// The director and the sound are at this frame of the song.
+    fn jump_to(&mut self, frame: u64) {
         self.actions.clear();
-        self.director.seek(target_frame, &mut self.actions);
+        self.director.seek(frame, &mut self.actions);
+        self.frame = frame;
+        self.start_here();
+    }
+
+    /// What the director has started sounds from here on, after a jump.
+    fn start_here(&mut self) {
         self.sounds = None;
         for action in self.actions.drain(..) {
             if let DirectorAction::StartSegment {
@@ -1342,9 +1517,13 @@ impl SongPlayer {
                 self.sounds = Some((segment, source_offset_frames as usize));
             }
         }
-        self.frame = target_frame;
+        self.arrive(self.director.snapshot().current_theme);
+    }
+
+    pub(crate) fn seek(&mut self, target_frame: u64, controls: &MinstrelControls) {
+        self.jump_to(target_frame);
         let state = self.director.snapshot();
-        self.arrive(state.current_theme);
+        self.jump = state.loop_count > 0;
         let ended = state.end_frame.is_some_and(|end| self.frame >= end);
         controls.finished.store(ended, Ordering::Release);
         controls.publish(
@@ -1381,24 +1560,22 @@ impl SongPlayer {
             return Err("mismatched song checkpoint length".into());
         }
         let join_state = JoinDirectorState::from_bytes(&bytes[12..]).map_err(|e| format!("{e}"))?;
+        // The director was last asked within the block that had just been rendered.
+        let since = frame.checked_sub(join_state.cursor_frame());
+        let Some(since) = since.filter(|since| *since <= u64::from(RATE)) else {
+            return Err("the song checkpoint is at two places".into());
+        };
         self.actions.clear();
         self.director
             .restore_state(&join_state, &mut self.actions)
             .map_err(|e| format!("{e}"))?;
-        self.sounds = None;
-        for action in self.actions.drain(..) {
-            if let DirectorAction::StartSegment {
-                segment,
-                source_offset_frames,
-                ..
-            } = action
-            {
-                self.sounds = Some((segment, source_offset_frames as usize));
-            }
-        }
         self.frame = frame;
+        self.start_here();
+        if let Some((_, at)) = &mut self.sounds {
+            *at += since as usize;
+        }
+        self.jump = false;
         let state = self.director.snapshot();
-        self.arrive(state.current_theme);
         controls.finished.store(
             state.end_frame.is_some_and(|end| self.frame >= end),
             Ordering::Release,

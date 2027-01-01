@@ -1,6 +1,8 @@
 //! A song's audio callback allocates and frees nothing, whatever a listener asks for. One test only: the count is the
 //! whole process's.
 
+mod one_scene;
+
 use std::sync::Arc;
 
 use aethergate::Offline;
@@ -98,4 +100,33 @@ fn the_callback_of_a_song_allocates_nothing() {
     }
     assert!(song.waited() > 0 && song.waited() < 20_000 * 128);
     assert_eq!(allocated, 0);
+
+    // One scene alone: how it meets itself becomes known while it plays, or stands still, or has to jump.
+    for sound in [one_scene::ramp(60_000), one_scene::noise(60_000)] {
+        let bytes = one_scene::song(&sound, None, true);
+        for (to, every) in [(0, 20), (0, 100), (1_000_000, 20)] {
+            let (song, mut loader) = open_arriving_song(&bytes[..], &PHONE).unwrap();
+            let controls = Arc::new(MinstrelControls::default());
+            let mut process = song.start(Ending::StartOver, Arc::clone(&controls));
+            process.seek_frame(to);
+            let mut offline = Offline::new(RATE, 2, 128, Box::new(process));
+            offline.render(&mut block);
+            let mut allocated = 0;
+            for number in 0..4_000 {
+                if number % every == 0 {
+                    loader.step().unwrap();
+                }
+                match number % 1000 {
+                    300 => controls.request_stay(),
+                    500 => controls.request_theme(song.theme(number / 1000 % 2).unwrap()),
+                    _ => {}
+                }
+                let before = allocation_count();
+                offline.render(&mut block);
+                allocated += allocation_count() - before;
+            }
+            assert_eq!(allocated, 0, "{to} {every}");
+            assert!(song.waited() < 2_000 * 128, "{to} {every}");
+        }
+    }
 }
