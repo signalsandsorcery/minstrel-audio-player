@@ -64,11 +64,15 @@ The page shows what is heard beside Play, at all times, and gives the song back 
 
 | To the worklet | What it does |
 |---|---|
-| `{ type: 'charm', mode }` | Chooses a Charm: 0 none, 1 Beatrify, 2 Voice Overlay, 3 Hostile Stall, which fails on purpose. |
+| `{ type: 'charm', mode }` | Chooses a Charm: 0 none, 1 Beatrify, 2 Voice Overlay, 3 Hostile Stall, which fails on purpose, 4 Pocket Dub, 5 Deep Work Focus. |
 | `{ type: 'original-mix', on }` | Plays the song without the Charm, over 50 ms. The Charm stays chosen. |
 
 The worklet sends `{ type: 'charm', badge, tier }` after its first block and whenever one of them changes, also when the
 engine sets a Charm aside by itself. `badge` is 0 `ORIGINAL MIX`, 1 `CHARM ACTIVE` or 2 `CHARM SHED`. `tier` is
 `CharmQualityTier`: 0 full, 1 reduced, 2 without overlays, 3 bypassed.
+
+**Break the Charm** chooses Hostile Stall, and a second press brings the earlier Charm back. Hostile Stall reports
+ten times the time a block allows, so the player sets it aside. The time is a made-up number: nothing holds the audio
+thread up. A player cannot interrupt a Charm that does, and one that took 50 ms would be heard as a gap.
 
 `node --test examples/web/worklet.test.mjs` checks the messages with a stand-in for the engine.

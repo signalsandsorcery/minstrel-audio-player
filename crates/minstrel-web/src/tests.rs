@@ -267,6 +267,16 @@ fn web_charm_harness_runs_beatrify_voice_hostile_stall_and_original_mix_bypass()
     assert_eq!(charm_quality_tier(), 3, "BypassDsp");
     assert!(charm_protected_blocks() >= 20);
 
+    // 3b. Mend the Charm: choosing a healthy Charm (Beatrify) resets fault/cooldown so it is CHARM ACTIVE right away.
+    set_charm_mode(1);
+    process(MAX_FRAMES);
+    assert_eq!(
+        charm_badge(),
+        1,
+        "healthy Charm returns immediately after HostileStall"
+    );
+    assert_eq!(charm_quality_tier(), 0, "Full quality tier restored");
+
     // 4. 50 ms Original Mix bypass -> badge immediately reports ORIGINAL MIX (0) and ramps back to passthrough.
     set_charm_original_mix(true);
     assert_eq!(charm_badge(), 0);

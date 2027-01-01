@@ -278,6 +278,10 @@ impl CharmRuntime {
 
     /// Selects the active prototype charm mode.
     pub fn set_mode(&mut self, mode: CharmMode) {
+        if mode != self.mode {
+            self.block_counter = 0;
+            self.host.reset_for_new_charm();
+        }
         self.mode = mode;
         self.host
             .set_enabled(mode != CharmMode::None && !self.original_mix_bypass);
@@ -384,8 +388,8 @@ impl CharmRuntime {
                 );
             }
             CharmMode::HostileStall => {
-                // Inject deterministic 50 ms stall (>100% block budget) + periodic NaN to prove Tier-0 shedding.
-                self.hostile.inject_nan = block_idx % 64 == 8;
+                // Inject deterministic NaN on block 2 and >100% block budget from block 4 to prove Tier-0 shedding.
+                self.hostile.inject_nan = block_idx == 2 || block_idx % 64 == 8;
                 let cpu_pct = if block_idx >= 4 { 1_000.0 } else { 20.0 };
                 self.host.process_block(
                     &mut self.hostile,
@@ -598,6 +602,19 @@ impl CharmHost {
             self.ewma_cpu_pct = 0.0;
         }
         self.enabled = enabled;
+    }
+
+    /// Clears any fault or cooldown from an earlier charm when switching to a different charm,
+    /// while preserving smooth wet/dry ramp continuity.
+    pub fn reset_for_new_charm(&mut self) {
+        self.latched = false;
+        self.misses = 0;
+        self.misses_remaining = 0;
+        self.cooldown_remaining = 0;
+        self.ewma_cpu_pct = 0.0;
+        self.tier = CharmQualityTier::Full;
+        self.shed_reason = None;
+        self.shed_pending = false;
     }
 
     /// Returns a copy of the host's live health snapshot.
