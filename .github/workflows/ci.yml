@@ -39,6 +39,15 @@ jobs:
       - run: cargo check -p minstrel-engine --no-default-features --locked --target wasm32-unknown-unknown
       - run: cargo build -p minstrel-web --locked --target wasm32-unknown-unknown
       - run: node --test examples/web/worklet.test.mjs
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-linux-android
+      - run: cargo check -p minstrel-android-jni --features android-jni --locked --target aarch64-linux-android
   test:
     strategy:
       fail-fast: false
