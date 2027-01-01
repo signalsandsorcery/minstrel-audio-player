@@ -19,6 +19,8 @@ use wayfinder::{
 };
 
 const MAX_FRAMES: usize = 128;
+/// No scene, as the C header has it. JavaScript reads it as `-1`. A song's first scene is `0`.
+const NO_SCENE: u32 = u32::MAX;
 
 struct WebState {
     runner: WebRunner,
@@ -391,23 +393,25 @@ pub extern "C" fn stay_held() -> bool {
     STATE.with_borrow(|s| s.as_ref().is_some_and(|st| st.controls.stay_held()))
 }
 
-/// The scene that is playing or being entered, as of the last rendered block (`0` before the first block).
+/// The scene that is playing or being entered, as of the last rendered block (`u32::MAX`, `-1` in JavaScript, before the
+/// first block).
 #[unsafe(no_mangle)]
 pub extern "C" fn current_theme() -> u32 {
     STATE.with_borrow(|s| {
         s.as_ref()
             .and_then(|st| st.controls.current_theme())
-            .map_or(0, |theme| theme.0)
+            .map_or(NO_SCENE, |theme| theme.0)
     })
 }
 
-/// The destination of the pending scene change, as of the last rendered block (`0` when none is pending).
+/// The destination of the pending scene change, as of the last rendered block (`u32::MAX`, `-1` in JavaScript, when none
+/// is pending). In a song from a file the arrangement's own next scene is pending too.
 #[unsafe(no_mangle)]
 pub extern "C" fn pending_theme() -> u32 {
     STATE.with_borrow(|s| {
         s.as_ref()
             .and_then(|st| st.controls.pending_change())
-            .map_or(0, |theme| theme.0)
+            .map_or(NO_SCENE, |theme| theme.0)
     })
 }
 

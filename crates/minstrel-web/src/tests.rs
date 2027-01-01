@@ -50,7 +50,7 @@ fn before_the_start_every_export_answers_and_nothing_sounds() {
     set_paused(true);
     assert!(output_ptr(0).is_null());
     assert_eq!((scene_report(), stay_report()), (0, 0));
-    assert_eq!((current_theme(), pending_theme()), (0, 0));
+    assert_eq!((current_theme(), pending_theme()), (NO_SCENE, NO_SCENE));
     assert!(!stay_held());
     assert_eq!((meter_peak(), meter_rms()), (0.0, 0.0));
 }
@@ -96,7 +96,7 @@ fn a_scene_asked_for_comes_at_the_bar_through_its_bridge() {
     assert_eq!(pending_theme(), 3, "not before the bar");
     // The rest of this bar, the bridge's one, and a bit.
     play(2 * BAR);
-    assert_eq!((current_theme(), pending_theme()), (3, 0));
+    assert_eq!((current_theme(), pending_theme()), (3, NO_SCENE));
     assert!(play(BAR) > 0.05);
 }
 
@@ -108,7 +108,7 @@ fn every_scene_request_is_answered() {
     assert_eq!(ask(9), UNKNOWN);
     assert_eq!(ask(2), QUEUED);
     assert_eq!(ask(1), CHANGE_CANCELLED);
-    assert_eq!(pending_theme(), 0);
+    assert_eq!(pending_theme(), NO_SCENE);
     play(3 * BAR);
     assert_eq!(current_theme(), 1, "the change was taken back");
 }
@@ -123,7 +123,7 @@ fn a_stay_takes_the_change_back_and_can_be_withdrawn() {
     play(1);
     let code = answered(before, stay_report());
     assert!((1..=4).contains(&code), "done: {code}");
-    assert_eq!(pending_theme(), 0);
+    assert_eq!(pending_theme(), NO_SCENE);
     assert!(stay_held());
     let before = stay_report();
     withdraw_stay();

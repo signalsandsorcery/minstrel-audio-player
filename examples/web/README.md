@@ -29,6 +29,9 @@ Then open <http://127.0.0.1:8080/>.
 | 18 | `SCENE_IN_TRANSITION` | Refused: a transition is playing. It completes. Known limit: the request is not kept for the scene that follows, so ask again once that scene plays. |
 | 11 | `UNSUPPORTED` | Refused: the player is not playing an interactive song. |
 
+Two requests before one block are one: the later. It gets the one answer. While the music is paused a request waits and
+is answered when it goes on. In a song from a file, a request during a transition is kept for the scene that follows.
+
 The page does not show these answers yet.
 
 ## What is heard
@@ -49,7 +52,7 @@ The worklet takes two more messages and sends one. The page has no Stay button y
 
 Each is answered once, by the next rendered block: `{ type: 'stay', serial, code, held, theme, pending }`. `serial`
 counts answers from 1. `held` says whether a boundary is held, `theme` is the scene playing and `pending` the
-scene a pending change leads to (0 for none). `code` is `minstrel_engine::StayCode::number`:
+scene a pending change leads to (-1 for none). `code` is `minstrel_engine::StayCode::number`:
 
 | `code` | Text | Meaning |
 |---|---|---|
@@ -82,4 +85,5 @@ engine sets a Charm aside by itself. `badge` is 0 `ORIGINAL MIX`, 1 `CHARM ACTIV
 ten times the time a block allows, so the player sets it aside. The time is a made-up number: nothing holds the audio
 thread up. A player cannot interrupt a Charm that does, and one that took 50 ms would be heard as a gap.
 
-`node --test examples/web/worklet.test.mjs` checks the messages with a stand-in for the engine.
+`node --test examples/web/worklet.test.mjs` checks the Charm messages with a stand-in for the engine.
+`node --test examples/web/player.test.mjs` checks requests, Stay and whole songs with the real one, so build it first.
