@@ -1584,4 +1584,33 @@ mod tests {
         );
         assert_eq!(runtime.position_tick, tick_before);
     }
+    #[test]
+    fn beats_go_on_while_a_passage_plays_again() {
+        let bytes: &[u8] = include_bytes!("../tests/two-scenes.sasplay");
+        let (song, mut loader) =
+            crate::song::open_arriving_song(bytes, &crate::song::PHONE).unwrap();
+        // The first scene and its passage from 96,000 to 192,000, and not all of the second.
+        while song.loaded().0 < 484_000 {
+            loader.step().unwrap();
+        }
+        let controls = std::sync::Arc::<crate::MinstrelControls>::default();
+        let mut process = song.start(crate::song::Ending::Stop, controls.clone());
+        let mut buffer = [0.0; 256];
+        // To the middle of the third time.
+        for block in 1..=2_625_u64 {
+            process.render_interleaved(128, 2, &mut buffer);
+            let beat = controls.presentation().scene_beat.unwrap();
+            let played = block * 128;
+            // The entrance comes before the scene, and the passage ends at 192,000 each time.
+            if (200_000..).contains(&played) && !played.is_multiple_of(96_000) {
+                assert!(song.repeats());
+                assert_eq!(beat.step, 1.0, "{played}");
+                let at = (beat.end_scene_frame - 96_000.0).rem_euclid(96_000.0);
+                let want = (played % 96_000) as f64;
+                let apart = (at - want).abs();
+                assert!(apart.min(96_000.0 - apart) <= 480.0, "{played}: {at}");
+            }
+        }
+        assert_eq!(song.repeated(), 2);
+    }
 }

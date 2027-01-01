@@ -248,6 +248,56 @@ fn a_song_that_has_not_arrived_stands_still() {
 }
 
 #[test]
+fn while_a_passage_plays_again_the_song_stands_at_its_end() {
+    for (rate, frames) in [(48_000, 128), (48_000, 1_234), (44_100, 128)] {
+        let (song, mut loader) = open_arriving_song(BYTES, &PHONE).unwrap();
+        while song.loaded().0 < 384_000 + 100_000 {
+            loader.step().unwrap();
+        }
+        let controls = Arc::new(MinstrelControls::default());
+        // So that what is heard lies inside a block, not at its edge.
+        controls.set_output_latency_frames(Some(437));
+        let mut process = song.start(Ending::Stop, Arc::clone(&controls));
+        process.set_host_rate(rate);
+        let mut buffer = vec![0.0; frames * 2];
+        let (mut stood, mut before, mut end) = (0, 0, 0);
+        let mut behind = Vec::new();
+        for call in 0..rate as usize * 20 / frames {
+            process.render_interleaved(frames, 2, &mut buffer);
+            let clock = controls.presentation();
+            let at = clock.audible_song_frame;
+            // How far the song is behind what was heard.
+            let heard = clock.audible_frame as f64 * 48_000.0 / f64::from(rate);
+            behind.push((at, heard - at as f64));
+            assert!(at >= before, "{rate} {frames}: {before} then {at}");
+            let most = (frames as f64 * 48_000.0 / f64::from(rate)).ceil() as u64 + 1;
+            assert!(at - before <= most, "{rate} {frames}: {before} then {at}");
+            if at == before && at > 0 {
+                (stood, end) = (stood + 1, at);
+            }
+            before = at;
+            if call == rate as usize * 7 / frames {
+                while loader.step().unwrap() {}
+            }
+        }
+        // From its first frame on it is exactly the two passes behind, also where it went on inside a block.
+        let last = behind.last().unwrap().1;
+        for (at, by) in behind.iter().filter(|(at, _)| *at > end) {
+            assert!(
+                (by - last).abs() < 2.0,
+                "{rate} {frames}: {by} at {at}, then {last}"
+            );
+        }
+        // Two passes of two seconds each, and the song goes on from the passage's end.
+        assert_eq!(song.repeated(), 2);
+        let seconds = (stood * frames) as f64 / f64::from(rate);
+        assert!((seconds - 4.0).abs() < 0.05, "{rate} {frames}: {seconds} s");
+        assert!((191_990..=193_000).contains(&end), "{rate} {frames}: {end}");
+        assert!(before > end + 400_000, "{before}");
+    }
+}
+
+#[test]
 fn a_song_that_runs_dry_is_heard_to_stop_one_latency_later() {
     for rate in [48_000, 44_100] {
         let (song, mut loader) = open_arriving_song(BYTES, &PHONE).unwrap();

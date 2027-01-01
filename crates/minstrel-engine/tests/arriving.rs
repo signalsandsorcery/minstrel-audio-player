@@ -125,22 +125,18 @@ fn it_waits_in_silence_and_goes_on_at_the_very_next_frame() {
 
 fn waits_and_goes_on(bytes: &'static [u8]) {
     let whole = open_song(bytes).unwrap();
-    let calls = 30_000;
-    let mut reference = Offline::new(
-        RATE,
-        2,
-        CALL as u32,
-        Box::new(whole.start(Ending::StartOver, Arc::default())),
-    );
+    // Behind the passage that could play again.
+    let (calls, stay) = (30_000, whole.song().stay.clone());
+    let from = stay.map_or(0, |stay| stay.frames.end as u64 + 2_000);
+    let mut process = whole.start(Ending::StartOver, Arc::default());
+    process.seek_frame(from);
+    let mut reference = Offline::new(RATE, 2, CALL as u32, Box::new(process));
     let expected = render(&mut reference, calls);
 
     let (song, mut loader) = arriving(bytes);
-    let mut offline = Offline::new(
-        RATE,
-        2,
-        CALL as u32,
-        Box::new(song.start(Ending::StartOver, Arc::default())),
-    );
+    let mut process = song.start(Ending::StartOver, Arc::default());
+    process.seek_frame(from);
+    let mut offline = Offline::new(RATE, 2, CALL as u32, Box::new(process));
     let mut played = Vec::new();
     let (mut waits, mut random) = (0, 7u32);
     for _ in 0..calls {
@@ -226,4 +222,138 @@ fn a_song_that_is_streamed_from_a_file_sounds_as_one_opened_whole() {
         let streamed = song.into_process(Ending::StartOver, Arc::clone(&other));
         assert!(heard(streamed, &other) == expected);
     }
+}
+
+/// Where the first scene's prepared passage begins and ends in the song, and the whole song, played to its end.
+fn passage() -> (usize, usize, Vec<f32>) {
+    let whole = open_song(SONGS[0]).unwrap();
+    let stay = whole.song().stay.clone().unwrap();
+    let mut process = whole.start(Ending::Stop, Arc::default());
+    let mut out = vec![0.0; 900_000 * 2];
+    process.render_interleaved(900_000, 2, &mut out);
+    // The entrance plays over the start of the scene.
+    let scene = whole.song().scenes[0].clip.samples();
+    let region = &scene[stay.frames.start * 2..stay.frames.end * 2];
+    let at = |f: usize| {
+        out[f * 2..]
+            .iter()
+            .zip(region)
+            .take(4_000)
+            .all(|(a, b)| *a == f32::from(*b) / 32_768.0)
+    };
+    let start = (stay.frames.start - 1_000..stay.frames.start + 1_000)
+        .find(|f| at(*f))
+        .unwrap();
+    (start, start + stay.frames.len(), out)
+}
+
+/// The prepared passage of the first scene plays again until the join and the next scene are there, each time to its end.
+#[test]
+fn the_prepared_passage_plays_again_until_what_follows_is_here() {
+    let (start, end, whole) = passage();
+    let cut = |from: usize, to: usize| &whole[from * 2..to * 2];
+    for (frames, asks) in [(128, false), (1_234, false), (128, true)] {
+        let (song, mut loader) = arriving(SONGS[0]);
+        let controls = Arc::<MinstrelControls>::default();
+        let mut process = song.start(Ending::Stop, Arc::clone(&controls));
+        // The first scene is here, and not all of the second.
+        while song.loaded().0 < 384_000 + 100_000 {
+            loader.step().unwrap();
+        }
+        let mut heard = Vec::new();
+        let mut buffer = vec![0.0; frames * 2];
+        // To the middle of the second time.
+        let middle = end + (end - start) + (end - start) / 2;
+        while heard.len() < middle * 2 {
+            process.render_interleaved(frames, 2, &mut buffer);
+            heard.extend_from_slice(&buffer);
+            assert_eq!(song.repeats(), song.repeated() > 0);
+            // A Stay is the listener's own, and comes on top.
+            if asks && heard.len() / 2 / frames == 800 {
+                controls.request_stay();
+            }
+        }
+        assert_eq!(song.repeated(), if asks { 1 } else { 2 });
+        // It arrives in the middle, and the passage still plays to its end.
+        while loader.step().unwrap() {}
+        while heard.len() < whole.len() {
+            process.render_interleaved(frames, 2, &mut buffer);
+            heard.extend_from_slice(&buffer);
+        }
+        let mut expected = cut(0, end).to_vec();
+        expected.extend_from_slice(cut(start, end));
+        expected.extend_from_slice(cut(start, end));
+        expected.extend_from_slice(cut(end, whole.len() / 2));
+        assert!(
+            heard[..whole.len()] == expected[..whole.len()],
+            "{frames} {asks}"
+        );
+        assert_eq!((song.waited(), song.repeats()), (0, false));
+        assert_eq!(song.stood(), song.repeated() * (end - start) as u64);
+        assert_eq!(song.repeated(), if asks { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn a_song_that_arrives_in_time_repeats_nothing() {
+    let (_, _, whole) = passage();
+    let (song, mut loader) = arriving(SONGS[0]);
+    let mut process = song.start(Ending::Stop, Arc::default());
+    let mut heard = vec![0.0; whole.len()];
+    for call in heard.chunks_mut(CALL * 2) {
+        // Far faster than it is played.
+        loader.step().unwrap();
+        process.render_interleaved(call.len() / 2, 2, call);
+    }
+    assert_eq!((song.repeated(), song.waited()), (0, 0));
+    assert!(heard == whole);
+}
+
+/// Plays the song to its end over a line that gives `per_second(t)` blocks at second `t`. Gives the song and, for the first
+/// time it went on after a repeat, whether all of it was there.
+fn over(per_second: impl Fn(f64) -> f64) -> (ArrivingSong, Option<bool>) {
+    let (song, mut loader) = arriving(SONGS[0]);
+    (0..6).for_each(|_| assert!(loader.step().unwrap()));
+    let mut process = song.start(Ending::Stop, Arc::default());
+    let (mut due, mut went_on) = (1.0, None);
+    let mut buffer = [0.0; CALL * 2];
+    for call in 0..30 * RATE as usize / CALL {
+        let second = CALL as f64 / f64::from(RATE);
+        due += per_second(call as f64 * second) * second;
+        while due >= 1.0 {
+            loader.step().unwrap();
+            due -= 1.0;
+        }
+        let repeating = song.repeats();
+        process.render_interleaved(CALL, 2, &mut buffer);
+        if repeating && !song.repeats() && went_on.is_none() {
+            went_on = Some(song.loaded().0 == song.loaded().1);
+        }
+    }
+    (song, went_on)
+}
+
+/// Blocks in a second when a song comes as fast as it is played.
+const AS_PLAYED: f64 = RATE as f64 / 4096.0;
+
+#[test]
+fn a_slow_song_goes_on_as_soon_as_the_rest_will_come_in_time() {
+    // The passage ends after 4 seconds. The line is fast at first, and slower than playback from then on.
+    let slow = |times: f64| move |t: f64| AS_PLAYED * if t < 1.5 { 4.0 } else { times };
+    for times in [0.5, 0.7] {
+        let (song, went_on) = over(slow(times));
+        assert_eq!(song.waited(), 0, "{times}");
+        assert!(song.repeated() > 0, "{times}");
+        assert_eq!(went_on, Some(false), "{times}: it waited for all of it");
+    }
+    // What came early makes up for this one.
+    let (song, _) = over(slow(0.85));
+    assert_eq!((song.waited(), song.repeated()), (0, 0));
+}
+
+#[test]
+fn a_song_that_was_fast_and_comes_no_more_is_not_trusted() {
+    let (song, went_on) = over(|t| if t < 1.5 { AS_PLAYED * 4.0 } else { 0.0 });
+    assert_eq!((song.waited(), went_on), (0, None));
+    assert!(song.repeats());
 }
