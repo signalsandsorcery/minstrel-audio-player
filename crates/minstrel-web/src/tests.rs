@@ -353,3 +353,20 @@ fn the_page_reads_what_is_heard_one_latency_behind() {
     assert_eq!(clock[6..9], [852.0, 1.0, 17_750_000.0]);
     assert!(clock[9] > 0.0);
 }
+
+#[test]
+fn a_charm_that_the_artist_does_not_allow_is_not_offered_and_not_heard() {
+    let song = include_bytes!("../../minstrel-engine/tests/two-scenes-v1.sasplay");
+    let mut song = runepact_container::open_sasplay_archive(song, &[]).unwrap();
+    song.members.remove("manifest.json");
+    song.work.pact.allow_overlay_audio = false;
+    let song = runepact_container::write_sasplay_archive(&song.work, &song.members).unwrap();
+    // SAFETY: `song` is valid for the whole call.
+    assert_eq!(unsafe { start_sasplay(song.as_ptr(), song.len(), true) }, 2);
+    let allowed: Vec<u32> = (0..=5).filter(|&mode| charm_allowed(mode)).collect();
+    assert_eq!(allowed, [0, 3, 4, 5]);
+    set_charm_mode(1);
+    assert_eq!(charm_badge(), 0, "Beatrify is refused");
+    set_charm_mode(4);
+    assert_eq!(charm_badge(), 1, "Pocket Dub is allowed");
+}

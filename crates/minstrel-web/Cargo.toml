@@ -17,3 +17,6 @@ minstrel-engine = { path = "../minstrel-engine" }
 orrery-time.workspace = true
 scriptorium-codec.workspace = true
 wayfinder.workspace = true
+
+[dev-dependencies]
+runepact-container.workspace = true

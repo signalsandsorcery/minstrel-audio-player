@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-pub use runepact_reader::{CallbackReadAt, Limits, RATE, ReadAt, ReadAtError, Refusal};
+pub use runepact_reader::{ArtistPact, CallbackReadAt, Limits, RATE, ReadAt, ReadAtError, Refusal};
 use runepact_reader::{Clip, Code, Edge, SEAM_FRAMES, Seam, SeamScan, Song, StreamingSong};
 use wayfinder::{
     BridgeId, DirectorAction, FrameJoin, JoinDirector, JoinDirectorState, PlaceGraph, PlaceSpec,
@@ -219,6 +219,11 @@ fn theme(place: usize) -> ThemeId {
 }
 
 impl PlayableSong {
+    /// What the song's artist lets charms do: for [`crate::charm_host::CharmRuntime::set_pact`].
+    pub fn pact(&self) -> &ArtistPact {
+        self.song.pact()
+    }
+
     /// The song itself: names, order and audio.
     pub fn song(&self) -> &Song {
         &self.song
@@ -489,6 +494,11 @@ fn streaming_graph<R: ReadAt>(
 }
 
 impl<R: ReadAt + Send + 'static> StreamingPlayableSong<R> {
+    /// What the song's artist lets charms do: for [`crate::charm_host::CharmRuntime::set_pact`].
+    pub fn pact(&self) -> &ArtistPact {
+        self.reader.pact()
+    }
+
     /// Consumes this validated streaming song into a [`MinstrelProcess`] that streams decoded blocks through the
     /// bounded-RAM LRU cache during playback.
     pub fn into_process(self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
@@ -603,6 +613,7 @@ pub struct ArrivingSong {
     feel: Vec<(Option<f64>, Option<f64>)>,
     order: Vec<usize>,
     stay_place: Option<usize>,
+    pact: ArtistPact,
     places: Vec<usize>,
     bridge_offsets: Arc<[i64]>,
     stop: PlaceGraph,
@@ -721,6 +732,7 @@ pub fn open_arriving_song<R: ReadAt>(
         names: scenes.map(|s| (s.id.clone(), s.name.clone())).collect(),
         order: reader.order().to_vec(),
         stay_place: reader.stay().map(|stay| stay.place),
+        pact: reader.pact().clone(),
         places: song.places,
         bridge_offsets: song.bridge_offsets,
         stop: song.stop,
@@ -744,6 +756,11 @@ fn whole(samples: &[f32]) -> Block {
 }
 
 impl ArrivingSong {
+    /// What the song's artist lets charms do: for [`crate::charm_host::CharmRuntime::set_pact`].
+    pub fn pact(&self) -> &ArtistPact {
+        &self.pact
+    }
+
     /// Id and name of each scene, sorted by id as in [`Song::scenes`].
     pub fn scenes(&self) -> &[(String, String)] {
         &self.names

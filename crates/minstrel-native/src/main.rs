@@ -62,9 +62,11 @@ fn render(path: &Path, charm_mode: Option<CharmMode>, wav: Option<&Path>) -> Res
     owner.open_with(path, Ending::Stop)?;
     let song = owner.current.expect("successful open installs a song");
     let mut offline = Offline::new(RATE, 2, 128, Box::new(song.bundle.process));
+    let mut allowed = true;
     let mut charm = charm_mode.map(|mode| {
         let mut rt = CharmRuntime::new(RATE, 128);
-        rt.set_mode(mode);
+        rt.set_pact(&song.pact);
+        allowed = rt.set_mode(mode);
         rt
     });
     let mut buf = [0.0f32; 256];
@@ -115,6 +117,7 @@ fn render(path: &Path, charm_mode: Option<CharmMode>, wav: Option<&Path>) -> Res
                 "pcm_sha256": digest,
                 "charm_mode": rt.mode().as_str(),
                 "charm_badge": rt.badge().label(),
+                "charm_allowed": allowed,
                 "quality_tier": format!("{:?}", st.quality_tier),
                 "protected_blocks": st.protected_blocks,
                 "wet_mix_permille": st.wet_mix_permille,

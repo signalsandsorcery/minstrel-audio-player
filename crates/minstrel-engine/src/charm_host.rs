@@ -6,6 +6,7 @@
 //! dropout, or non-finite output sample.
 
 use crate::presentation::{PresentationClock, SceneBeatSync, frames_to_ns};
+use crate::song::ArtistPact;
 
 /// Graduated 4-stage quality tier driven by the host supervisor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,6 +170,19 @@ impl CharmMode {
             Self::HostileStall => "hostile-stall",
             Self::PocketDub => "pocket-dub",
             Self::DeepWorkFocus => "deep-work-focus",
+        }
+    }
+
+    /// Whether the artist's pact lets this charm play with the song. [`CharmMode::None`] is always allowed.
+    ///
+    /// No charm here changes the harmony or chooses scenes, so `locked_harmony` and `allow_traversal_steering` refuse none.
+    pub const fn allowed_by(self, pact: &ArtistPact) -> bool {
+        match self {
+            Self::None => true,
+            Self::Beatrify | Self::VoiceOverlay => pact.allow_overlay_audio,
+            Self::HostileStall | Self::PocketDub | Self::DeepWorkFocus => {
+                pact.allow_master_processing
+            }
         }
     }
 
@@ -372,6 +386,9 @@ pub struct CharmRuntime {
     max_block_frames: usize,
     thermal: ThermalPressure,
     mode: CharmMode,
+    /// The charm that was selected last, for its way out.
+    last: CharmMode,
+    pact: ArtistPact,
     original_mix_bypass: bool,
     milli_bpm: u32,
     position_tick: u64,
@@ -405,6 +422,8 @@ impl CharmRuntime {
             max_block_frames,
             thermal: ThermalPressure::default(),
             mode: CharmMode::None,
+            last: CharmMode::None,
+            pact: ArtistPact::default(),
             original_mix_bypass: false,
             milli_bpm: 120_000,
             position_tick: 0,
@@ -438,15 +457,34 @@ impl CharmRuntime {
         }
     }
 
-    /// Selects the active prototype charm mode.
-    pub fn set_mode(&mut self, mode: CharmMode) {
+    /// Takes over what the artist allows: [`crate::song::PlayableSong::pact`]. Call it for every song, before a charm is
+    /// selected. A charm that is on and not allowed goes off. Until it is called, every charm is allowed.
+    pub fn set_pact(&mut self, pact: &ArtistPact) {
+        self.pact = pact.clone();
+        self.set_mode(self.mode);
+    }
+
+    /// Whether the song's artist allows this charm ([`CharmMode::allowed_by`]).
+    pub const fn allows(&self, mode: CharmMode) -> bool {
+        mode.allowed_by(&self.pact)
+    }
+
+    /// Selects the active prototype charm mode. One that the artist does not allow is refused: the answer is `false`, and
+    /// the song is heard as it is ([`CharmMode::None`]).
+    pub fn set_mode(&mut self, mode: CharmMode) -> bool {
+        let allowed = self.allows(mode);
+        let mode = if allowed { mode } else { CharmMode::None };
         if mode != self.mode {
             self.block_counter = 0;
             self.host.reset_for_new_charm();
         }
         self.mode = mode;
+        if mode != CharmMode::None {
+            self.last = mode;
+        }
         self.host
             .set_enabled(mode != CharmMode::None && !self.original_mix_bypass);
+        allowed
     }
 
     /// Returns the currently selected charm mode.
@@ -625,7 +663,12 @@ impl CharmRuntime {
         }
         let lookahead = self.lookahead();
         let block_idx = self.block_counter;
-        match self.mode {
+        // A charm that was switched off is the one that fades out.
+        let heard = match self.mode {
+            CharmMode::None => self.last,
+            mode => mode,
+        };
+        match heard {
             CharmMode::None | CharmMode::Beatrify => {
                 self.beatrify
                     .set_sub_tick(self.tick_remainder, self.standing_still);

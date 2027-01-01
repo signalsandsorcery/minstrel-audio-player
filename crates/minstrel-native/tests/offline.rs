@@ -119,3 +119,25 @@ fn cli_charm_harness_verifies_beatrify_voice_hostile_stall_shedding_and_original
     assert_eq!(stall["frames"], 779_520);
     assert!(stall["protected_blocks"].as_u64().unwrap() > 6_000);
 }
+
+#[test]
+fn a_charm_that_the_artist_does_not_allow_leaves_the_song_as_it_is() {
+    let song = include_bytes!("../../minstrel-engine/tests/two-scenes-v1.sasplay");
+    let mut song = runepact_container::open_sasplay_archive(song, &[]).unwrap();
+    song.members.remove("manifest.json");
+    song.work.pact.allow_overlay_audio = false;
+    let song = runepact_container::write_sasplay_archive(&song.work, &song.members).unwrap();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-overlay.sasplay");
+    std::fs::write(&path, song).unwrap();
+    let told = |mode: &str| -> Value {
+        let output = offline_charm(mode, path.to_str().unwrap());
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let [song, refused, allowed] = ["original-mix", "beatrify", "pocket-dub"].map(told);
+    assert_eq!(refused["charm_allowed"], false);
+    assert_eq!(refused["charm_mode"], "original-mix");
+    assert_eq!(refused["pcm_sha256"], song["pcm_sha256"]);
+    assert_eq!(allowed["charm_allowed"], true);
+    assert_ne!(allowed["pcm_sha256"], song["pcm_sha256"]);
+}

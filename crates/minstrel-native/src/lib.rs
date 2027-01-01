@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use minstrel_engine::song::{self, Ending, Refusal, open_song};
+use minstrel_engine::song::{self, ArtistPact, Ending, Refusal, open_song};
 use minstrel_engine::{MinstrelControls, PlayerError, SasplayBundle};
 
 #[cfg(feature = "prototype-songs")]
@@ -83,6 +83,8 @@ pub struct PreparedSong {
     pub controls: Arc<MinstrelControls>,
     /// How many frames it plays before it ends by itself. `None`: it goes on until somebody ends it.
     pub frames: Option<u64>,
+    /// What the song's artist lets charms do.
+    pub pact: ArtistPact,
 }
 
 #[derive(Default)]
@@ -142,5 +144,6 @@ fn prepare_song(body: Vec<u8>, ending: Ending) -> Result<PreparedSong, OpenError
         },
         controls,
         frames: (ending == Ending::Stop).then(|| song.frames()),
+        pact: song.pact().clone(),
     })
 }

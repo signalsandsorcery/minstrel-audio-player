@@ -270,5 +270,6 @@ pub(crate) fn prepare_song(body: Vec<u8>) -> Result<PreparedSong, OpenError> {
         bundle,
         controls,
         frames: None,
+        pact: Default::default(),
     })
 }

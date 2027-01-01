@@ -389,6 +389,7 @@ dependencies = [
  "aethergate",
  "minstrel-engine",
  "runepact",
+ "runepact-container",
  "serde",
  "serde_json",
  "sha2",
@@ -402,6 +403,7 @@ dependencies = [
  "aethergate-web",
  "minstrel-engine",
  "orrery-time",
+ "runepact-container",
  "scriptorium-codec",
  "wayfinder",
 ]
@@ -527,7 +529,7 @@ dependencies = [
 [[package]]
 name = "runepact"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=0e69358eaf0f796c5abd5a5ae4be512c8243af8d#0e69358eaf0f796c5abd5a5ae4be512c8243af8d"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
 dependencies = [
  "serde",
  "serde_json",
@@ -536,7 +538,7 @@ dependencies = [
 [[package]]
 name = "runepact-container"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=0e69358eaf0f796c5abd5a5ae4be512c8243af8d#0e69358eaf0f796c5abd5a5ae4be512c8243af8d"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
 dependencies = [
  "runepact-core",
  "serde_json",
@@ -546,7 +548,7 @@ dependencies = [
 [[package]]
 name = "runepact-core"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=0e69358eaf0f796c5abd5a5ae4be512c8243af8d#0e69358eaf0f796c5abd5a5ae4be512c8243af8d"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
 dependencies = [
  "serde",
  "serde_json",
@@ -555,7 +557,7 @@ dependencies = [
 [[package]]
 name = "runepact-reader"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=0e69358eaf0f796c5abd5a5ae4be512c8243af8d#0e69358eaf0f796c5abd5a5ae4be512c8243af8d"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
 dependencies = [
  "runepact-container",
  "runepact-core",
@@ -568,7 +570,7 @@ dependencies = [
 [[package]]
 name = "runepact-writer"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=0e69358eaf0f796c5abd5a5ae4be512c8243af8d#0e69358eaf0f796c5abd5a5ae4be512c8243af8d"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=1f97be4b7ba792237d3e3e237c9750c883f2f154#1f97be4b7ba792237d3e3e237c9750c883f2f154"
 dependencies = [
  "runepact-reader",
  "scriptorium-codec",

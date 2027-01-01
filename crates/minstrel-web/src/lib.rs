@@ -231,11 +231,13 @@ pub unsafe extern "C" fn start_sasplay_at_rate(
     let controls = Arc::new(MinstrelControls::default());
     let proc = song.start(ending, Arc::clone(&controls));
     let runner = WebRunner::new(Box::new(proc), host_rate, 2, MAX_FRAMES as u32);
+    let mut charm = CharmRuntime::new(host_rate, MAX_FRAMES);
+    charm.set_pact(song.pact());
     STATE.set(Some(WebState {
         runner,
         controls,
         song_themes,
-        charm: CharmRuntime::new(host_rate, MAX_FRAMES),
+        charm,
         charm_out: [[0.0; MAX_FRAMES]; 2],
         charm_active_out: false,
         clock: [0.0; 10],
@@ -442,7 +444,8 @@ pub extern "C" fn meter_rms() -> f32 {
 }
 
 /// Selects a runtime Rune Charm (`0` = Original Mix, `1` = Beatrify, `2` = Voice Overlay,
-/// `3` = Hostile Stall, `4` = Pocket Dub, `5` = Deep Work Focus).
+/// `3` = Hostile Stall, `4` = Pocket Dub, `5` = Deep Work Focus). One that the song's artist does not allow is refused,
+/// and the Original Mix plays: ask [`charm_allowed`] before it is offered.
 #[unsafe(no_mangle)]
 pub extern "C" fn set_charm_mode(mode: u32) {
     STATE.with_borrow_mut(|s| {
@@ -450,6 +453,15 @@ pub extern "C" fn set_charm_mode(mode: u32) {
             st.charm.set_mode(CharmMode::from_code(mode));
         }
     });
+}
+
+/// Whether the song's artist allows this Rune Charm (the numbers of [`set_charm_mode`]). Ask it after every start.
+#[unsafe(no_mangle)]
+pub extern "C" fn charm_allowed(mode: u32) -> bool {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .is_none_or(|st| st.charm.allows(CharmMode::from_code(mode)))
+    })
 }
 
 /// Number of normalized (`0.0..=1.0`) macro dials exposed by the currently selected Rune Charm (`0..=4`).
