@@ -3,6 +3,7 @@
 //! sounds at every frame. This module copies samples.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -502,6 +503,9 @@ struct Arrival {
     waits: AtomicBool,
     /// Frames of silence played because the sound was not there.
     waited: AtomicU64,
+    /// A prepared passage plays again now because the next scene is not there, and how often one has.
+    repeats: AtomicBool,
+    repeated: AtomicU64,
     loaded: AtomicU64,
 }
 
@@ -511,11 +515,23 @@ impl Arrival {
         let block = self.sounds[sound].blocks.get(at / BLOCK)?.get()?;
         block.get(at % BLOCK..)
     }
+
+    /// Whether all these frames of a sound are there. One load for each block.
+    fn whole(&self, sound: usize, frames: Range<u64>) -> bool {
+        let (first, end) = (frames.start as usize / BLOCK, frames.end as usize);
+        let blocks = self.sounds[sound].blocks.get(first..end.div_ceil(BLOCK));
+        frames.is_empty() || blocks.is_some_and(|b| b.iter().all(|b| b.get().is_some()))
+    }
 }
 
 /// A song that plays while it arrives. Its [`Loader`] reads the sound on a thread of its own and [`ArrivingSong::start`] gives a
-/// process for the audio thread, which never waits: where the sound is not there yet it plays silence, the song stands
-/// still, and it goes on at the very next frame. All of the decoded song is kept, as an opened [`PlayableSong`] is.
+/// process for the audio thread, which never waits.
+///
+/// A scene with a passage that the artist has prepared to repeat ([`Stay`](MinstrelControls::request_stay)'s) is left only
+/// when what follows is there: the rest of the scene, the join, and the next scene up to the end of its own such passage, or
+/// whole. Until then the passage plays again, and each time it ends the song looks once more. That uses up no Stay and changes
+/// no request; the song itself stands still at the passage's end. Anywhere else the song never makes up a loop: where the
+/// sound is not there yet it plays silence, the song stands still, and it goes on at the very next frame. All of the decoded song is kept, as an opened [`PlayableSong`] is.
 #[derive(Debug)]
 pub struct ArrivingSong {
     arrival: Arc<Arrival>,
@@ -586,6 +602,8 @@ pub fn open_arriving_song<R: ReadAt>(
         after: AtomicU64::new(NONE),
         waits: AtomicBool::new(false),
         waited: AtomicU64::new(0),
+        repeats: AtomicBool::new(false),
+        repeated: AtomicU64::new(0),
         loaded: AtomicU64::new(0),
     });
     let mut plan = Vec::new();
@@ -675,6 +693,16 @@ impl ArrivingSong {
         self.arrival.waited.load(Ordering::Relaxed)
     }
 
+    /// Whether a passage plays again now because what follows is not there yet.
+    pub fn repeats(&self) -> bool {
+        self.arrival.repeats.load(Ordering::Relaxed)
+    }
+
+    /// How many times a passage has played again for that reason.
+    pub fn repeated(&self) -> u64 {
+        self.arrival.repeated.load(Ordering::Relaxed)
+    }
+
     /// As [`PlayableSong::start`].
     pub fn start(&self, ending: Ending, controls: Arc<MinstrelControls>) -> MinstrelProcess {
         let graph = match ending {
@@ -687,6 +715,7 @@ impl ArrivingSong {
         self.arrival.scene.store(NONE, Ordering::Relaxed);
         self.arrival.after.store(NONE, Ordering::Relaxed);
         self.arrival.waits.store(false, Ordering::Relaxed);
+        self.arrival.repeats.store(false, Ordering::Relaxed);
         let player = SongPlayer::new(
             SongBacking::Arriving(Arc::clone(&self.arrival)),
             self.places.clone(),
@@ -819,6 +848,19 @@ pub(crate) struct SongPlayer {
     changes: Vec<(u64, ThemeId)>,
     /// Whether the song stood still at the end of the last block because it has not arrived.
     waiting: bool,
+    /// The next frame of the passage that plays again while the song stands still at its end.
+    again: Option<usize>,
+    /// Frames of the song at the end of the last block, after it last stood still.
+    run: usize,
+    /// The song has gone on in the middle of a block, until [`SongPlayer::went_on`] takes it.
+    went_on: bool,
+}
+
+fn copy(frames: &[[i16; 2]], left: &mut [f32], right: &mut [f32]) {
+    for ((l, r), frame) in left.iter_mut().zip(right).zip(frames) {
+        *l = f32::from(frame[0]) / 32_768.0;
+        *r = f32::from(frame[1]) / 32_768.0;
+    }
 }
 
 /// Changes that can wait to be taken. A block has one or two.
@@ -837,6 +879,9 @@ impl SongPlayer {
             theme,
             changes: Vec::with_capacity(CHANGES),
             waiting: false,
+            again: None,
+            run: 0,
+            went_on: false,
         }
     }
 
@@ -850,6 +895,78 @@ impl SongPlayer {
 
     pub(crate) fn waits(&self) -> bool {
         self.waiting
+    }
+
+    /// How many of the last rendered frames are the song's own, without a stop between them.
+    pub(crate) fn run(&self) -> usize {
+        self.run
+    }
+
+    pub(crate) fn went_on(&mut self) -> bool {
+        std::mem::take(&mut self.went_on)
+    }
+
+    /// Whether all that follows the passage is there: to the end of this scene's pass, the join, and the next scene to its own
+    /// safe point.
+    fn follows(&self, arrival: &Arrival, place: ThemeId, from: u64) -> bool {
+        let (graph, now) = (self.director.graph(), self.director.snapshot());
+        let Some(spec) = graph.place(place) else {
+            return true;
+        };
+        let sound = |place: ThemeId| arrival.scenes[self.scenes[place.0 as usize]];
+        let (join, next) = match now.pending_theme {
+            Some(next) => (graph.join(place, next), graph.place(next)),
+            None if now.pending_end => (spec.end, None),
+            None => (Some(spec.seam), Some(spec)),
+        };
+        let leave = join.map_or(spec.frames, |join| join.leave_frame);
+        arrival.whole(sound(place), from..leave)
+            && (join.and_then(|join| join.clip)).is_none_or(|(clip, frames)| {
+                arrival.whole(arrival.joins[clip.0 as usize], 0..frames)
+            })
+            && next.is_none_or(|next| {
+                let enter = join.map_or(0, |join| join.enter_frame);
+                let safe = (next.stay.map(|stay| stay.leave_frame)).filter(|end| *end > enter);
+                arrival.whole(sound(next.id), enter..safe.unwrap_or(next.frames))
+            })
+    }
+
+    /// At the end of a prepared passage whose song has not arrived further: plays it again, for at most the rest of the
+    /// block. Gives the frames played; 0 when the song goes on.
+    fn play_again(&mut self, left: &mut [f32], right: &mut [f32]) -> usize {
+        let SongBacking::Arriving(arrival) = &self.backing else {
+            return 0;
+        };
+        let Some((SegmentRef::Theme(place), at)) = self.sounds else {
+            return 0;
+        };
+        let passage = self.director.graph().place(place).and_then(|p| p.stay);
+        let Some(passage) = passage.filter(|p| p.leave_frame == at as u64) else {
+            return 0;
+        };
+        let (start, end) = (passage.enter_frame as usize, at);
+        let from = match self.again {
+            Some(from) if from < end => from,
+            _ if self.follows(arrival, place, at as u64) => {
+                self.went_on |= self.again.take().is_some();
+                arrival.repeats.store(false, Ordering::Relaxed);
+                return 0;
+            }
+            _ => {
+                arrival.repeats.store(true, Ordering::Relaxed);
+                arrival.repeated.fetch_add(1, Ordering::Relaxed);
+                start
+            }
+        };
+        // All of it was there when it played.
+        let sound = arrival.scenes[self.scenes[place.0 as usize]];
+        let Some(frames) = arrival.ready(sound, from) else {
+            return 0;
+        };
+        let count = frames.len().min(end - from).min(left.len());
+        copy(&frames[..count], left, right);
+        self.again = Some(from + count);
+        count
     }
 
     pub(crate) fn end(&self) -> Option<u64> {
@@ -871,6 +988,9 @@ impl SongPlayer {
         self.theme = theme;
         self.changes.clear();
         self.waiting = false;
+        self.again = None;
+        self.run = 0;
+        self.went_on = false;
     }
 
     /// Takes every change due at the frame that is rendered next.
@@ -922,9 +1042,26 @@ impl SongPlayer {
         let mut done = 0;
         while done < left.len() {
             self.change();
+            let again = self.play_again(&mut left[done..], &mut right[done..]);
+            if again > 0 {
+                // The song stands still at the end of the passage, and the rest of this block is decided there again.
+                self.run = 0;
+                self.waiting = true;
+                done += again;
+                continue;
+            }
+            self.waiting = false;
             let change = self.director.next_change().unwrap_or(u64::MAX);
             let room = (left.len() - done) as u64;
             let mut count = room.min(change.saturating_sub(self.frame)).max(1) as usize;
+            if matches!(self.backing, SongBacking::Arriving(_))
+                && let Some((SegmentRef::Theme(place), at)) = self.sounds
+                && let Some(passage) = self.director.graph().place(place).and_then(|p| p.stay)
+                && let Some(ahead) = passage.leave_frame.checked_sub(at as u64)
+                && ahead > 0
+            {
+                count = count.min(ahead as usize);
+            }
             if let Some((segment, at)) = &mut self.sounds {
                 match &mut self.backing {
                     SongBacking::Resident { song, clips } => {
@@ -991,21 +1128,19 @@ impl SongPlayer {
                             // The song stands still: the rest of the call is silence, and nothing below moves.
                             arrival.waited.fetch_add(room, Ordering::Relaxed);
                             self.waiting = true;
+                            self.run = 0;
                             left[done..].fill(0.0);
                             right[done..].fill(0.0);
                             break;
                         };
                         count = count.min(frames.len());
-                        let lanes = left[done..].iter_mut().zip(&mut right[done..]);
-                        for ((l, r), frame) in lanes.zip(&frames[..count]) {
-                            *l = f32::from(frame[0]) / 32_768.0;
-                            *r = f32::from(frame[1]) / 32_768.0;
-                        }
+                        copy(&frames[..count], &mut left[done..], &mut right[done..]);
                         *at += count;
                     }
                 }
             }
             done += count;
+            self.run += count;
             self.frame += count as u64;
         }
 

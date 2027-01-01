@@ -480,12 +480,8 @@ impl StreamResampler {
         if !self.primed {
             return 0.0;
         }
-        // Silence of a song that waits is no frame of it.
-        let unread = if player.waits() {
-            0
-        } else {
-            self.buf_len - self.buf_pos
-        };
+        // What sounds while a song stands still is no frame of it.
+        let unread = (self.buf_len - self.buf_pos).min(player.run());
         unread as f64 + 3.0 - self.frac
     }
 
@@ -1785,9 +1781,20 @@ impl MinstrelProcess {
             self.clock.note(start, still(place), scene);
             return;
         }
-        // The song's frame `at` is this far into the block.
-        let offset = |at: f64| ((at - place.at) / place.step - 1e-6).ceil().max(0.0) as u64;
+        let into = |at: f64| ((at - place.at) / place.step - 1e-6).ceil().max(0.0) as u64;
         let after = self.place().0;
+        // A song that stood still at the block's start and then went on.
+        let went_on = match &mut self.mode {
+            EngineMode::Song(player) => player.went_on(),
+            _ => false,
+        };
+        let stood = if went_on {
+            (frames as u64).saturating_sub(into(after.at))
+        } else {
+            0
+        };
+        // The song's frame `at` is this far into the block.
+        let offset = |at: f64| stood + into(at);
         let end = after.end;
         let waits = matches!(&self.mode, EngineMode::Song(player) if player.waits());
         let went = if waits {
@@ -1795,8 +1802,12 @@ impl MinstrelProcess {
         } else {
             frames as u64
         };
+        if stood > 0 {
+            self.clock.note(start, still(place), scene);
+        }
         if went > 0 {
-            self.clock.note(start, Place { end, ..place }, scene);
+            self.clock
+                .note(start + stood, Place { end, ..place }, scene);
         }
         let clock = &mut self.clock;
         let mut enter = |at: u64, theme: ThemeId| {
@@ -1806,7 +1817,7 @@ impl MinstrelProcess {
             if now {
                 let place = Place {
                     end,
-                    ..place.after(from)
+                    ..place.after(from - stood)
                 };
                 clock.note(start + from, place, Some(theme));
             }
