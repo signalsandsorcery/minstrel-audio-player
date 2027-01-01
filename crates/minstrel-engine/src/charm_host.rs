@@ -106,7 +106,7 @@ impl CharmBadge {
     }
 }
 
-/// Built-in prototype Rune Charm modes selectable from Web and CLI harnesses.
+/// Built-in prototype and SDK Rune Charm modes selectable from Web and CLI harnesses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CharmMode {
@@ -119,26 +119,34 @@ pub enum CharmMode {
     VoiceOverlay = 2,
     /// Over-budget / NaN fault-injection charm proving Tier-0 dry-rail immunity.
     HostileStall = 3,
+    /// Tempo-synced dotted-eighth dub echo charm hosted via `familiar-charm-abi`.
+    PocketDub = 4,
+    /// Spectral focus filter and calm traversal charm hosted via `familiar-charm-abi`.
+    DeepWorkFocus = 5,
 }
 
 impl CharmMode {
-    /// Parses a numeric Web/FFI mode code (`0..=3`, unknown codes map to [`CharmMode::None`]).
+    /// Parses a numeric Web/FFI mode code (`0..=5`, unknown codes map to [`CharmMode::None`]).
     pub const fn from_code(code: u32) -> Self {
         match code {
             1 => Self::Beatrify,
             2 => Self::VoiceOverlay,
             3 => Self::HostileStall,
+            4 => Self::PocketDub,
+            5 => Self::DeepWorkFocus,
             _ => Self::None,
         }
     }
 
-    /// Parses a CLI mode flag (`"original-mix"`, `"beatrify"`, `"voice-overlay"`, `"hostile-stall"`).
+    /// Parses a CLI mode flag (`"original-mix"`, `"beatrify"`, `"voice-overlay"`, `"hostile-stall"`, `"pocket-dub"`, `"deep-work-focus"`).
     pub fn parse_name(name: &str) -> Option<Self> {
         match name {
             "none" | "original-mix" => Some(Self::None),
             "beatrify" => Some(Self::Beatrify),
             "voice-overlay" => Some(Self::VoiceOverlay),
             "hostile-stall" => Some(Self::HostileStall),
+            "pocket-dub" => Some(Self::PocketDub),
+            "deep-work-focus" => Some(Self::DeepWorkFocus),
             _ => None,
         }
     }
@@ -150,7 +158,67 @@ impl CharmMode {
             Self::Beatrify => "beatrify",
             Self::VoiceOverlay => "voice-overlay",
             Self::HostileStall => "hostile-stall",
+            Self::PocketDub => "pocket-dub",
+            Self::DeepWorkFocus => "deep-work-focus",
         }
+    }
+}
+
+/// Bridges any `#![no_std]` [`familiar_charm_abi::RuneCharmProcessor`] into Minstrel's [`HostedCharm`] supervisor.
+pub struct AbiCharmAdapter<C: familiar_charm_abi::RuneCharmProcessor>(pub C);
+
+impl<C: familiar_charm_abi::RuneCharmProcessor> HostedCharm for AbiCharmAdapter<C> {
+    fn set_quality(&mut self, tier: CharmQualityTier) {
+        let abi_tier = match tier {
+            CharmQualityTier::Full => familiar_charm_abi::QualityTier::Full,
+            CharmQualityTier::Reduced => familiar_charm_abi::QualityTier::Reduced,
+            CharmQualityTier::ShedOverlays => familiar_charm_abi::QualityTier::ShedOverlays,
+            CharmQualityTier::BypassDsp => familiar_charm_abi::QualityTier::BypassDsp,
+        };
+        self.0.set_quality(abi_tier);
+    }
+
+    fn process_block(
+        &mut self,
+        frame: &CharmLookaheadFrame,
+        song_left: &mut [f32],
+        song_right: &mut [f32],
+        overlay_left: &mut [f32],
+        overlay_right: &mut [f32],
+    ) {
+        let bar_ticks = 3_840u32;
+        let rem_bar =
+            (bar_ticks - ((frame.position_tick % u64::from(bar_ticks)) as u32)) % bar_ticks;
+        let rem_beat = (960 - ((frame.position_tick % 960) as u32)) % 960;
+        let horizon = familiar_charm_abi::HorizonClockFrame {
+            lookahead: familiar_charm_abi::MusicalLookaheadFrame {
+                sample_rate_hz: frame.sample_rate_hz,
+                ticks_per_quarter: 960,
+                position_tick: frame.position_tick,
+                lookahead_ticks: bar_ticks,
+                milli_bpm: frame.milli_bpm,
+                meter_numerator: 4,
+                meter_denominator: 4,
+                key_root_pc: 0,
+                key_is_minor: false,
+                energy_permille: 500,
+                vocal_occupied: frame.vocal_occupied,
+            },
+            downbeat_phase_ticks: rem_bar,
+            ticks_until_cutoff: bar_ticks,
+            vocal_free_window_ticks: if frame.vocal_occupied { 0 } else { bar_ticks },
+            next_drum_transient_ticks: rem_beat,
+            chord_interval_mask: 0b1001_0001,
+            presentation_time_ns: 0,
+            output_latency_ns: 0,
+        };
+        let _ = self.0.process_horizon_block(
+            &horizon,
+            song_left,
+            song_right,
+            overlay_left,
+            overlay_right,
+        );
     }
 }
 
@@ -169,6 +237,8 @@ pub struct CharmRuntime {
     beatrify: BeatrifyCharm,
     voice: PreStagedVoiceOverlayCharm,
     hostile: HostileStallCharm,
+    pocket_dub: Box<AbiCharmAdapter<familiar_charm_abi::charms::PocketDubCharm>>,
+    deep_work: AbiCharmAdapter<familiar_charm_abi::charms::DeepWorkFocusCharm>,
     dry_left: Vec<f32>,
     dry_right: Vec<f32>,
     wet_left: Vec<f32>,
@@ -195,6 +265,10 @@ impl CharmRuntime {
             beatrify: BeatrifyCharm::new(),
             voice: PreStagedVoiceOverlayCharm::new(),
             hostile: HostileStallCharm::new(),
+            pocket_dub: Box::new(AbiCharmAdapter(
+                familiar_charm_abi::charms::PocketDubCharm::default(),
+            )),
+            deep_work: AbiCharmAdapter(familiar_charm_abi::charms::DeepWorkFocusCharm::default()),
             dry_left: vec![0.0; max_block_frames],
             dry_right: vec![0.0; max_block_frames],
             wet_left: vec![0.0; max_block_frames],
@@ -321,6 +395,30 @@ impl CharmRuntime {
                     &mut out_left[..frames],
                     &mut out_right[..frames],
                     cpu_pct,
+                    self.thermal,
+                );
+            }
+            CharmMode::PocketDub => {
+                self.host.process_block(
+                    &mut *self.pocket_dub,
+                    &lookahead,
+                    &dry_left[..frames],
+                    &dry_right[..frames],
+                    &mut out_left[..frames],
+                    &mut out_right[..frames],
+                    14.0,
+                    self.thermal,
+                );
+            }
+            CharmMode::DeepWorkFocus => {
+                self.host.process_block(
+                    &mut self.deep_work,
+                    &lookahead,
+                    &dry_left[..frames],
+                    &dry_right[..frames],
+                    &mut out_left[..frames],
+                    &mut out_right[..frames],
+                    10.0,
                     self.thermal,
                 );
             }

@@ -246,10 +246,12 @@ fn web_charm_harness_runs_beatrify_voice_hostile_stall_and_original_mix_bypass()
     let beatrify_first = unsafe { *output_ptr(0) };
     assert!(beatrify_first.is_finite());
 
-    // 2. Voice Overlay active -> badge stays CHARM ACTIVE (1).
-    set_charm_mode(2);
-    process(MAX_FRAMES);
-    assert_eq!(charm_badge(), 1);
+    // 2. Voice Overlay, Pocket Dub (familiar-charm-abi), and Deep Work Focus (familiar-charm-abi) all stay CHARM ACTIVE (1).
+    for mode in [2, 4, 5] {
+        set_charm_mode(mode);
+        process(MAX_FRAMES);
+        assert_eq!(charm_badge(), 1, "mode {mode} must report CHARM ACTIVE");
+    }
 
     // 3. Hostile Stall -> sheds immediately onto CHARM SHED (2) / BypassDsp (3) with 0 NaNs!
     set_charm_mode(3);
