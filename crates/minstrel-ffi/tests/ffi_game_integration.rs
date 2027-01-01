@@ -351,3 +351,68 @@ fn vfs_pak_streaming_sasplay_renders_bit_identical_to_resident() {
         minstrel_destroy(p_vfs);
     }
 }
+
+#[test]
+fn what_is_heard_lags_by_the_latency_and_runs_on_into_the_next_clip() {
+    let clock = |player| {
+        let mut clock = MinstrelPresentation::default();
+        assert_eq!(
+            unsafe { minstrel_get_presentation(player, &mut clock) },
+            MINSTREL_OK
+        );
+        clock
+    };
+    let (l, r) = sine_stereo(48_000, 220.0, 220.0, 48_000, 0.4);
+    let wav = encode_wav(&[&l, &r], 48_000, SampleFormat::F32).unwrap();
+    let mut buffer = [0.0f32; 480 * 2];
+    unsafe {
+        let player = minstrel_create(48_000, 480);
+        assert_eq!(clock(player).rendered_frames, 0, "nothing was played yet");
+        let load = || minstrel_load_clip_bytes(player, wav.as_ptr(), wav.len(), true);
+        let mut play = |blocks: usize| {
+            for _ in 0..blocks {
+                let out = buffer.as_mut_ptr();
+                assert_eq!(
+                    minstrel_render_interleaved(player, out, 480, 2),
+                    MINSTREL_OK
+                );
+            }
+        };
+        assert_eq!(load(), MINSTREL_OK);
+        play(20);
+        assert_eq!(clock(player).latency_known, 0);
+        assert_eq!(minstrel_set_output_latency_frames(player, 960), MINSTREL_OK);
+        play(1);
+        let now = clock(player);
+        assert_eq!((now.rendered_frames, now.audible_frame), (10_080, 9_120));
+        assert_eq!(now.audible_song_frame, 9_120);
+        assert_eq!(now.presentation_time_ns, 190_000_000);
+        assert_eq!(
+            (now.output_latency_frames, now.output_latency_ns),
+            (960, 20_000_000)
+        );
+        assert_eq!((now.sample_rate_hz, now.latency_known), (48_000, 1));
+        assert_eq!(now.audible_scene, u32::MAX);
+        assert!(now.host_ns > 0);
+
+        // The clip before is still heard for one latency.
+        assert_eq!(load(), MINSTREL_OK);
+        assert_eq!(clock(player), now, "loading takes no time");
+        play(2);
+        assert_eq!(clock(player).audible_song_frame, 9_600);
+        play(2);
+        let now = clock(player);
+        assert_eq!((now.audible_frame, now.audible_song_frame), (10_560, 480));
+
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            minstrel_get_presentation(player, null),
+            MINSTREL_ERR_NULL_PTR
+        );
+        assert_eq!(
+            minstrel_set_output_latency_frames(std::ptr::null_mut(), 1),
+            MINSTREL_ERR_NULL_PTR
+        );
+        minstrel_destroy(player);
+    }
+}

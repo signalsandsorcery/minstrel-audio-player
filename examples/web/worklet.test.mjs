@@ -15,6 +15,7 @@ function start() {
     set_charm_mode: mode => { engine.mode = mode; },
     set_charm_original_mix: on => { engine.bypass = on; },
     charm_badge: () => (engine.mode === 0 || engine.bypass ? 0 : engine.shed ? 2 : 1),
+    set_output_latency_frames: frames => { engine.latency = frames; },
     charm_quality_tier: () => (engine.shed ? 3 : 0),
   };
   let Processor;
@@ -44,6 +45,12 @@ test('what is heard is told once at the start and then at each change', () => {
   assert.equal(engine.mode, 1, 'the Charm stays chosen');
   ask({ type: 'original-mix', on: false });
   assert.deepEqual(block(), [[1, 0]]);
+});
+
+test('the latency that the page says in seconds reaches the engine in frames', () => {
+  const { engine, ask } = start();
+  ask({ type: 'latency', seconds: 0.0213 });
+  assert.equal(engine.latency, 1022);
 });
 
 test('a Charm that the engine sets aside by itself is told too', () => {

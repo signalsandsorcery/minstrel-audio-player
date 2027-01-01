@@ -19,6 +19,9 @@ runepact-reader.workspace = true
 scriptorium-codec.workspace = true
 wayfinder.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+runecraft-rt = "0.4.1"
+
 [dev-dependencies]
 aethergate-web.workspace = true
 runecraft-rt = "0.4.1"

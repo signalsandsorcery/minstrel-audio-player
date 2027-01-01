@@ -31,6 +31,13 @@ Then open <http://127.0.0.1:8080/>.
 
 The page does not show these answers yet.
 
+## What is heard
+
+`{ type: 'latency', seconds }` tells the player how long after it is rendered the music is heard. The page sends
+`AudioContext.baseLatency + AudioContext.outputLatency` at the start and once a second, because a headset can join.
+`presentation_ptr()` then points to 10 doubles for the scene, the frame and the time that are heard now, for lyrics and
+lights. Their order is in `minstrel-web`'s source. The page does not draw with them yet.
+
 ## Stay
 
 The worklet takes two more messages and sends one. The page has no Stay button yet.

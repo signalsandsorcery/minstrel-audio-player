@@ -105,6 +105,32 @@ pub struct MinstrelSnapshot {
     pub rms_meter: f32,
 }
 
+/// What is heard, one output latency behind what was rendered ([`minstrel_get_presentation`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinstrelPresentation {
+    /// Frames rendered so far, silence while paused included.
+    pub rendered_frames: u64,
+    /// The frame, of all that were rendered, that is heard as the latest render call begins. It never goes back.
+    pub audible_frame: u64,
+    /// Where in the song that frame is, in the unit of [`minstrel_request_seek`].
+    pub audible_song_frame: u64,
+    /// `audible_frame` as time, in nanoseconds of audio.
+    pub presentation_time_ns: u64,
+    /// How long after it is rendered a frame is heard, in nanoseconds.
+    pub output_latency_ns: u64,
+    /// When the latest render call began, in nanoseconds of the host's monotonic clock.
+    pub host_ns: u64,
+    /// `output_latency_ns` in frames.
+    pub output_latency_frames: u32,
+    /// The output sample rate in Hz (`0` before the first render call).
+    pub sample_rate_hz: u32,
+    /// The scene/place ID that is heard (`u32::MAX` if none).
+    pub audible_scene: u32,
+    /// `1` if [`minstrel_set_output_latency_frames`] gave the latency, else `0`.
+    pub latency_known: u32,
+}
+
 /// Opaque multi-instance player handle owned by the C host.
 pub struct MinstrelPlayer {
     process: MinstrelProcess,
@@ -132,6 +158,7 @@ impl MinstrelPlayer {
         // Resize internal scratch capacity to `max_frames` up front so render never allocates.
         let mut warm = vec![0.0f32; max_frames * 2];
         process.render_interleaved(max_frames.min(128), 2, &mut warm[..max_frames.min(128) * 2]);
+        process.restart_clock();
         Self {
             process,
             controls,
@@ -143,6 +170,7 @@ impl MinstrelPlayer {
 
     fn replace_process(&mut self, mut next: MinstrelProcess) {
         next.set_host_rate(self.sample_rate);
+        next.continue_clock(&self.process);
         // Ensure scratch capacity covers `max_block_frames` before audio thread touches it.
         let granted = aethergate_granted_for(self.sample_rate, self.max_block_frames);
         let _ = granted;
@@ -679,6 +707,49 @@ pub unsafe extern "C" fn minstrel_get_snapshot(
             reserved: 0,
             peak_meter: p.controls.meters.peak(),
             rms_meter: p.controls.meters.rms(),
+        };
+    }
+    MINSTREL_OK
+}
+
+/// Says how many frames after it is rendered a sample is heard: what the engine's mixer and the device hold. It moves
+/// [`minstrel_get_presentation`] only, not the audio.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn minstrel_set_output_latency_frames(
+    player: *mut MinstrelPlayer,
+    frames: u32,
+) -> i32 {
+    if player.is_null() {
+        return MINSTREL_ERR_NULL_PTR;
+    }
+    unsafe { &*player }
+        .controls
+        .set_output_latency_frames(Some(frames));
+    MINSTREL_OK
+}
+
+/// Reads what is heard, all of one render call, into `*out_presentation`. Safe from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn minstrel_get_presentation(
+    player: *const MinstrelPlayer,
+    out_presentation: *mut MinstrelPresentation,
+) -> i32 {
+    if player.is_null() || out_presentation.is_null() {
+        return MINSTREL_ERR_NULL_PTR;
+    }
+    let clock = unsafe { &*player }.controls.presentation();
+    unsafe {
+        *out_presentation = MinstrelPresentation {
+            rendered_frames: clock.rendered_frames,
+            audible_frame: clock.audible_frame,
+            audible_song_frame: clock.audible_song_frame,
+            presentation_time_ns: clock.presentation_time_ns,
+            output_latency_ns: clock.output_latency_ns,
+            host_ns: clock.host_ns,
+            output_latency_frames: clock.output_latency_frames,
+            sample_rate_hz: clock.sample_rate_hz,
+            audible_scene: clock.audible_scene.map_or(u32::MAX, |scene| scene.0),
+            latency_known: u32::from(clock.latency_known),
         };
     }
     MINSTREL_OK

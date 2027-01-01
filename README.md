@@ -65,6 +65,8 @@ while !controls.is_finished() {
 # Ok::<(), minstrel_engine::song::Refusal>(())
 ```
 
+`controls.presentation()` says what is heard now: the scene, the song's frame and the time, one output latency behind what is rendered. Lyrics and lights belong with it. A device that gives its latency is asked; otherwise say it with `set_output_latency_frames`.
+
 `controls.request_stay()` keeps the scene that plays for one more round, `request_finish()` ends the song through its own exit, and `snapshot()` says which scene plays and what was answered. All of them can be called from any thread.
 
 ## Not in it yet

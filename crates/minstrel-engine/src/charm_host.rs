@@ -5,6 +5,8 @@
 //! sacrificed before base `.sasplay` audio playback can suffer a glitch,
 //! dropout, or non-finite output sample.
 
+use crate::presentation::{PresentationClock, frames_to_ns};
+
 /// Graduated 4-stage quality tier driven by the host supervisor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -58,6 +60,11 @@ pub struct CharmLookaheadFrame {
     pub milli_bpm: u32,
     /// True when vocals occupy the current lookahead window.
     pub vocal_occupied: bool,
+    /// What the listener hears as this block is made, in nanoseconds of audio
+    /// ([`PresentationClock::presentation_time_ns`]).
+    pub presentation_time_ns: u64,
+    /// How long after that this block is heard.
+    pub output_latency_ns: u64,
 }
 
 /// Runtime status snapshot exposed to transport badges and diagnostics.
@@ -209,8 +216,8 @@ impl<C: familiar_charm_abi::RuneCharmProcessor> HostedCharm for AbiCharmAdapter<
             vocal_free_window_ticks: if frame.vocal_occupied { 0 } else { bar_ticks },
             next_drum_transient_ticks: rem_beat,
             chord_interval_mask: 0b1001_0001,
-            presentation_time_ns: 0,
-            output_latency_ns: 0,
+            presentation_time_ns: frame.presentation_time_ns,
+            output_latency_ns: frame.output_latency_ns,
         };
         let _ = self.0.process_horizon_block(
             &horizon,
@@ -234,6 +241,9 @@ pub struct CharmRuntime {
     position_tick: u64,
     tick_remainder: u64,
     block_counter: u64,
+    presentation: PresentationClock,
+    /// Frames processed since `presentation` was set.
+    frames_since: u64,
     beatrify: BeatrifyCharm,
     voice: PreStagedVoiceOverlayCharm,
     hostile: HostileStallCharm,
@@ -262,6 +272,8 @@ impl CharmRuntime {
             position_tick: 0,
             tick_remainder: 0,
             block_counter: 0,
+            presentation: PresentationClock::default(),
+            frames_since: 0,
             beatrify: BeatrifyCharm::new(),
             voice: PreStagedVoiceOverlayCharm::new(),
             hostile: HostileStallCharm::new(),
@@ -314,6 +326,13 @@ impl CharmRuntime {
         self.milli_bpm = milli_bpm.max(1_000);
     }
 
+    /// Says what is heard at the callback whose audio is processed next ([`crate::MinstrelControls::presentation`]).
+    /// Without it, charms get the time of the audio they process, and no latency.
+    pub fn set_presentation(&mut self, clock: PresentationClock) {
+        self.presentation = clock;
+        self.frames_since = 0;
+    }
+
     /// Says how hot the device is; the next block follows it.
     pub fn set_thermal_pressure(&mut self, thermal: ThermalPressure) {
         self.thermal = thermal;
@@ -355,12 +374,7 @@ impl CharmRuntime {
             self.advance_clock(frames);
             return;
         }
-        let lookahead = CharmLookaheadFrame {
-            sample_rate_hz: self.sample_rate_hz,
-            position_tick: self.position_tick,
-            milli_bpm: self.milli_bpm,
-            vocal_occupied: false,
-        };
+        let lookahead = self.lookahead();
         let block_idx = self.block_counter;
         match self.mode {
             CharmMode::None | CharmMode::Beatrify => {
@@ -466,12 +480,26 @@ impl CharmRuntime {
         self.wet_right = wet_right;
     }
 
+    /// What the next block's charm is told.
+    fn lookahead(&self) -> CharmLookaheadFrame {
+        CharmLookaheadFrame {
+            sample_rate_hz: self.sample_rate_hz,
+            position_tick: self.position_tick,
+            milli_bpm: self.milli_bpm,
+            vocal_occupied: false,
+            presentation_time_ns: self.presentation.presentation_time_ns
+                + frames_to_ns(self.frames_since, self.sample_rate_hz),
+            output_latency_ns: self.presentation.output_latency_ns,
+        }
+    }
+
     fn advance_clock(&mut self, frames: usize) {
         // What is left over after whole ticks waits for the next block, or the beat would run slow.
         let per_tick = u64::from(self.sample_rate_hz) * 60_000;
         let due = self.tick_remainder + frames as u64 * 960 * u64::from(self.milli_bpm);
         self.position_tick = self.position_tick.saturating_add(due / per_tick);
         self.tick_remainder = due % per_tick;
+        self.frames_since += frames as u64;
         self.block_counter = self.block_counter.saturating_add(1);
     }
 }
@@ -1071,6 +1099,8 @@ mod tests {
             position_tick: 0,
             milli_bpm: 120_000,
             vocal_occupied,
+            presentation_time_ns: 0,
+            output_latency_ns: 0,
         }
     }
 
@@ -1298,5 +1328,65 @@ mod tests {
         second(&mut runtime); // it fades out
         assert!(second(&mut runtime).iter().all(|sample| *sample == 0.25));
         assert_eq!(runtime.badge(), CharmBadge::CharmShed);
+    }
+
+    #[test]
+    fn a_charm_is_told_what_is_heard_and_how_late() {
+        #[derive(Default)]
+        struct Told(Option<(u64, u64)>);
+        impl familiar_charm_abi::RuneCharmProcessor for Told {
+            fn manifest(&self) -> familiar_charm_abi::CharmManifest<'_> {
+                unreachable!()
+            }
+            fn set_quality(&mut self, _tier: familiar_charm_abi::QualityTier) {}
+            fn process_block(
+                &mut self,
+                _frame: &familiar_charm_abi::MusicalLookaheadFrame,
+                _song_left: &mut [f32],
+                _song_right: &mut [f32],
+                _overlay_left: &mut [f32],
+                _overlay_right: &mut [f32],
+            ) -> familiar_charm_abi::CharmOutput {
+                unreachable!()
+            }
+            fn process_horizon_block(
+                &mut self,
+                horizon: &familiar_charm_abi::HorizonClockFrame,
+                _song_left: &mut [f32],
+                _song_right: &mut [f32],
+                _overlay_left: &mut [f32],
+                _overlay_right: &mut [f32],
+            ) -> (
+                familiar_charm_abi::CharmOutput,
+                familiar_charm_abi::CharmWireIntent,
+                familiar_charm_abi::CharmMaterializationEvent,
+            ) {
+                self.0 = Some((horizon.presentation_time_ns, horizon.output_latency_ns));
+                (
+                    familiar_charm_abi::CharmOutput::default(),
+                    familiar_charm_abi::CharmWireIntent::None,
+                    familiar_charm_abi::CharmMaterializationEvent::None,
+                )
+            }
+        }
+        let mut runtime = CharmRuntime::new(48_000, 48);
+        let mut tell = |clock: Option<PresentationClock>| {
+            if let Some(clock) = clock {
+                runtime.set_presentation(clock);
+            }
+            let mut told = AbiCharmAdapter(Told::default());
+            told.process_block(&runtime.lookahead(), &mut [], &mut [], &mut [], &mut []);
+            // Two blocks of a millisecond each: one callback can be longer than a charm's block.
+            runtime.process_interleaved_in_place(&mut [0.0; 192]);
+            told.0.0.unwrap()
+        };
+        assert_eq!(tell(None), (0, 0));
+        assert_eq!(tell(None), (2_000_000, 0));
+        let controls = crate::MinstrelControls::default();
+        let mut clock = controls.presentation();
+        clock.presentation_time_ns = 7_000_000_000;
+        clock.output_latency_ns = 200_000_000;
+        assert_eq!(tell(Some(clock)), (7_000_000_000, 200_000_000));
+        assert_eq!(tell(None), (7_002_000_000, 200_000_000));
     }
 }
