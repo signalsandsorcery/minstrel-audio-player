@@ -1,0 +1,20 @@
+[package]
+name = "minstrel-fetch"
+description = "Reads a song from a network while it plays: only the bytes that are due, each of them once"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+runepact-reader.workspace = true
+
+[dev-dependencies]
+minstrel-engine = { path = "../minstrel-engine" }
+runepact-writer.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

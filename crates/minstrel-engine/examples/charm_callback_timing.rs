@@ -224,7 +224,12 @@ fn main() {
     let frames = args.next().unwrap_or(128);
     let period = Duration::from_nanos(frames as u64 * 1_000_000_000 / u64::from(RATE));
     // The schedule an audio device's own thread has.
-    let deadline = runecraft_rt::os::set_time_constraint(period, period / 2, period);
+    let role = runecraft_rt::os::promote_current(runecraft_rt::os::ThreadClass::Realtime {
+        period,
+        computation: period / 2,
+        constraint: period,
+    });
+    let deadline = role.is_ok();
     println!("deadline schedule granted: {deadline}");
     back_to_back(frames);
     run("light charm", seconds, frames, |_| 10);

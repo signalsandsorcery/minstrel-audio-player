@@ -222,3 +222,53 @@ fn sasplay_opens_renders_and_switches_scenes_interactively() {
     finish();
     play(1);
 }
+
+#[test]
+fn web_charm_harness_runs_beatrify_voice_hostile_stall_and_original_mix_bypass() {
+    let song_bytes = include_bytes!("../../minstrel-engine/tests/two-scenes.sasplay");
+    let ptr = alloc_bytes(song_bytes.len());
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` holds `song_bytes.len()` writable bytes from `alloc_bytes`.
+    let count = unsafe {
+        core::ptr::copy_nonoverlapping(song_bytes.as_ptr(), ptr, song_bytes.len());
+        let n = start_sasplay(ptr, song_bytes.len(), true);
+        free_bytes(ptr, song_bytes.len());
+        n
+    };
+    assert_eq!(count, 2);
+    assert_eq!(charm_badge(), 0, "ORIGINAL MIX by default");
+
+    // 1. Beatrify active -> badge is CHARM ACTIVE (1) and output is finite.
+    set_charm_mode(1);
+    assert_eq!(charm_badge(), 1);
+    process(MAX_FRAMES);
+    // SAFETY: `output_ptr` returns `MAX_FRAMES` valid `f32` samples after `start_sasplay`.
+    let beatrify_first = unsafe { *output_ptr(0) };
+    assert!(beatrify_first.is_finite());
+
+    // 2. Voice Overlay active -> badge stays CHARM ACTIVE (1).
+    set_charm_mode(2);
+    process(MAX_FRAMES);
+    assert_eq!(charm_badge(), 1);
+
+    // 3. Hostile Stall -> sheds immediately onto CHARM SHED (2) / BypassDsp (3) with 0 NaNs!
+    set_charm_mode(3);
+    for _ in 0..32 {
+        process(MAX_FRAMES);
+        for ch in 0..2 {
+            // SAFETY: `output_ptr(ch)` points to `MAX_FRAMES` valid `f32` values.
+            let slice = unsafe { core::slice::from_raw_parts(output_ptr(ch), MAX_FRAMES) };
+            assert!(slice.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        }
+    }
+    assert_eq!(charm_badge(), 2, "CHARM SHED when over budget / NaN");
+    assert_eq!(charm_quality_tier(), 3, "BypassDsp");
+    assert!(charm_protected_blocks() >= 20);
+
+    // 4. 50 ms Original Mix bypass -> badge immediately reports ORIGINAL MIX (0) and ramps back to passthrough.
+    set_charm_original_mix(true);
+    assert_eq!(charm_badge(), 0);
+    for _ in 0..32 {
+        process(MAX_FRAMES);
+    }
+}

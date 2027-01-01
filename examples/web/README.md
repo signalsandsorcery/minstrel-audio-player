@@ -57,3 +57,18 @@ scene a pending change leads to (0 for none). `code` is `minstrel_engine::StayCo
 | 9 | `STAY_NOT_HELD` | Refused: nothing is held to withdraw. |
 | 10 | `STAY_COMMITTED` | Refused: the held boundary has been reached. |
 | 11 | `UNSUPPORTED` | Refused: the player is not playing an interactive song. |
+
+## Charms
+
+The page shows what is heard beside Play, at all times, and gives the song back with one tap.
+
+| To the worklet | What it does |
+|---|---|
+| `{ type: 'charm', mode }` | Chooses a Charm: 0 none, 1 Beatrify, 2 Voice Overlay, 3 Hostile Stall, which fails on purpose. |
+| `{ type: 'original-mix', on }` | Plays the song without the Charm, over 50 ms. The Charm stays chosen. |
+
+The worklet sends `{ type: 'charm', badge, tier }` after its first block and whenever one of them changes, also when the
+engine sets a Charm aside by itself. `badge` is 0 `ORIGINAL MIX`, 1 `CHARM ACTIVE` or 2 `CHARM SHED`. `tier` is
+`CharmQualityTier`: 0 full, 1 reduced, 2 without overlays, 3 bypassed.
+
+`node --test examples/web/worklet.test.mjs` checks the messages with a stand-in for the engine.

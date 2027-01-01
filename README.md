@@ -1,7 +1,7 @@
 # Minstrel Audio Player
 
 <p align="center">
-  <img src="docs/images/minstrel.png" alt="A mechanical harp sends waves to twin gramophone horns" width="540">
+  <img src="docs/images/minstrel.png" alt="A mechanical harp sends waves to twin gramophone horns" width="100%">
 </p>
 
 **The interactive music player of Signals & Sorcery: a Rust playback core that runs on the desktop and in the browser.**

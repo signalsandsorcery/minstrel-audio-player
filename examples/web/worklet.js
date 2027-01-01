@@ -9,11 +9,14 @@ class MinstrelProcessor extends AudioWorkletProcessor {
     this.framesSinceMeter = 0;
     this.stayReport = this.wasm.stay_report();
     this.sceneReport = this.wasm.scene_report();
+    this.charmReport = -1;
     this.port.onmessage = ({ data }) => {
       if (data.type === 'theme') this.wasm.trigger_theme(data.id);
       else if (data.type === 'stay') this.wasm.stay();
       else if (data.type === 'withdraw-stay') this.wasm.withdraw_stay();
       else if (data.type === 'gain') this.wasm.set_gain_db(data.db);
+      else if (data.type === 'charm') this.wasm.set_charm_mode(data.mode);
+      else if (data.type === 'original-mix') this.wasm.set_charm_original_mix(data.on);
       else if (data.type === 'pause') this.wasm.set_paused(data.paused);
     };
   }
@@ -45,6 +48,13 @@ class MinstrelProcessor extends AudioWorkletProcessor {
     if (report !== this.stayReport) {
       this.stayReport = report;
       this.port.postMessage({ type: 'stay', serial: report >>> 8, code: report & 0xff, ...state() });
+    }
+    // What is heard, whenever it changes: the engine can set a Charm aside by itself to keep the song playing.
+    const badge = this.wasm.charm_badge();
+    const tier = this.wasm.charm_quality_tier();
+    if (badge * 4 + tier !== this.charmReport) {
+      this.charmReport = badge * 4 + tier;
+      this.port.postMessage({ type: 'charm', badge, tier });
     }
     this.framesSinceMeter += frames;
     if (this.framesSinceMeter >= sampleRate / 20) {

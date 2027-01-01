@@ -14,6 +14,12 @@
     .meter-wrap { background: #1e202c; border-radius: 6px; padding: .75rem; margin-top: 1rem; }
     .bar-bg { height: 12px; background: #0d0e13; border-radius: 4px; overflow: hidden; margin-top: .4rem; }
     .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #4cd964, #ffcc00, #ff3b30); transition: width 40ms linear; }
+    .charm { align-items: center; }
+    #charm-badge { padding: .45rem .7rem; border-radius: 6px; border: 1px solid #3c4257; color: #b5bbcc; font: 600 .8rem ui-monospace, Menlo, Consolas, monospace; letter-spacing: .05em; }
+    #charm-badge[data-badge="1"] { color: #6af2c5; border-color: #6af2c5; }
+    #charm-badge[data-badge="2"] { color: #e0a958; border-color: #e0a958; }
+    button:disabled, select:disabled { opacity: .45; cursor: default; }
+    select { background: #262938; color: #eceef4; border: 1px solid #3c4257; padding: .6rem; border-radius: 6px; font: inherit; }
     label { display: flex; justify-content: space-between; font-size: .85rem; color: #b5bbcc; }
   </style>
 </head>
@@ -28,6 +34,18 @@
   <div class="row">
     <button id="play-btn">Start / Play</button>
     <button id="pause-btn" disabled>Pause</button>
+  </div>
+
+  <!-- Always in sight: a listener must see whether a Charm changes the song, and get the song back with one tap. -->
+  <div class="row charm">
+    <span id="charm-badge" role="status" data-badge="0">ORIGINAL MIX</span>
+    <button id="original-mix" aria-pressed="false" disabled>Original Mix</button>
+    <select id="charm" aria-label="Charm" disabled>
+      <option value="0">No Charm</option>
+      <option value="1">Beatrify</option>
+      <option value="2">Voice Overlay</option>
+      <option value="3">Hostile Stall (test)</option>
+    </select>
   </div>
 
   <div class="row">
@@ -49,6 +67,30 @@
     const pauseBtn = document.getElementById('pause-btn');
     const themeBtns = [...document.querySelectorAll('.theme-btn')];
     const silent = document.getElementById('silent-anchor');
+    const charm = document.getElementById('charm');
+    const original = document.getElementById('original-mix');
+
+    // Only what the engine answers is shown, never what was asked for.
+    const showCharm = ({ badge }) => {
+      const name = charm.selectedOptions[0].textContent;
+      const shown = document.getElementById('charm-badge');
+      shown.dataset.badge = badge;
+      shown.textContent = ['ORIGINAL MIX', `CHARM ACTIVE: ${name}`, `CHARM SHED: ${name}`][badge];
+      shown.title = badge === 2 ? 'The Charm was set aside so that the song keeps playing.' : '';
+    };
+    let heard = { badge: 0 };
+    const bypass = (on) => {
+      original.setAttribute('aria-pressed', on);
+      original.classList.toggle('active', on);
+      node.port.postMessage({ type: 'original-mix', on });
+    };
+    original.onclick = () => bypass(original.getAttribute('aria-pressed') !== 'true');
+    charm.onchange = () => {
+      node.port.postMessage({ type: 'charm', mode: Number(charm.value) });
+      original.disabled = charm.value === '0';
+      bypass(false); // somebody who chooses a Charm wants to hear it
+      showCharm(heard);
+    };
 
     playBtn.onclick = async () => {
       if (!ctx) {
@@ -61,6 +103,7 @@
         });
         node.connect(ctx.destination);
         node.port.onmessage = ({ data }) => {
+          if (data.type === 'charm') showCharm(heard = data);
           if (data.type === 'meters') {
             const db = data.peak > 1e-6 ? 20 * Math.log10(data.peak) : -100;
             document.getElementById('peak-txt').textContent = db > -99 ? `${db.toFixed(1)} dBFS` : '-inf dBFS';
@@ -74,6 +117,7 @@
           });
         }
         pauseBtn.disabled = false;
+        charm.disabled = false;
         themeBtns.forEach(b => b.disabled = false);
       }
       if (ctx.state === 'suspended') await ctx.resume();

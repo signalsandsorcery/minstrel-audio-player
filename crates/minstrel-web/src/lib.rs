@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use aethergate_web::WebRunner;
+use minstrel_engine::charm_host::{CharmMode, CharmRuntime};
 use minstrel_engine::song::{Ending, RATE as SONG_RATE, open_song};
 use minstrel_engine::{AudioClip, MinstrelControls, MinstrelProcess, SegmentBank};
 use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
@@ -23,6 +24,9 @@ struct WebState {
     runner: WebRunner,
     controls: Arc<MinstrelControls>,
     song_themes: Vec<u32>,
+    charm: CharmRuntime,
+    charm_out: [[f32; MAX_FRAMES]; 2],
+    charm_active_out: bool,
 }
 
 thread_local!(static STATE: RefCell<Option<WebState>> = const { RefCell::new(None) });
@@ -141,6 +145,9 @@ pub extern "C" fn start(sample_rate: u32) -> bool {
         runner,
         controls,
         song_themes: vec![1, 2, 3],
+        charm: CharmRuntime::new(rate, MAX_FRAMES),
+        charm_out: [[0.0; MAX_FRAMES]; 2],
+        charm_active_out: false,
     }));
     true
 }
@@ -225,6 +232,9 @@ pub unsafe extern "C" fn start_sasplay_at_rate(
         runner,
         controls,
         song_themes,
+        charm: CharmRuntime::new(host_rate, MAX_FRAMES),
+        charm_out: [[0.0; MAX_FRAMES]; 2],
+        charm_active_out: false,
     }));
     count as i32
 }
@@ -267,7 +277,22 @@ pub extern "C" fn is_finished() -> bool {
 pub extern "C" fn process(frames: usize) {
     STATE.with_borrow_mut(|s| {
         if let Some(st) = s {
-            st.runner.render_quantum(frames.min(MAX_FRAMES));
+            let n = frames.min(MAX_FRAMES);
+            st.runner.render_quantum(n);
+            if st.charm.is_passthrough() {
+                st.charm_active_out = false;
+            } else if let (Some(dry_l), Some(dry_r)) = (
+                st.runner.planar_out_channel(0, MAX_FRAMES),
+                st.runner.planar_out_channel(1, MAX_FRAMES),
+            ) {
+                let mut tmp_l = [0.0f32; MAX_FRAMES];
+                let mut tmp_r = [0.0f32; MAX_FRAMES];
+                st.charm
+                    .process_planar(&dry_l[..n], &dry_r[..n], &mut tmp_l[..n], &mut tmp_r[..n]);
+                st.charm_out[0][..n].copy_from_slice(&tmp_l[..n]);
+                st.charm_out[1][..n].copy_from_slice(&tmp_r[..n]);
+                st.charm_active_out = true;
+            }
         }
     });
 }
@@ -276,9 +301,18 @@ pub extern "C" fn process(frames: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn output_ptr(ch: usize) -> *const f32 {
     STATE.with_borrow(|s| {
-        s.as_ref()
-            .and_then(|st| st.runner.planar_out_channel(ch, MAX_FRAMES))
-            .map_or(core::ptr::null(), |slice| slice.as_ptr())
+        let Some(st) = s.as_ref() else {
+            return core::ptr::null();
+        };
+        if st.charm_active_out {
+            st.charm_out
+                .get(ch)
+                .map_or(core::ptr::null(), |buf| buf.as_ptr())
+        } else {
+            st.runner
+                .planar_out_channel(ch, MAX_FRAMES)
+                .map_or(core::ptr::null(), |slice| slice.as_ptr())
+        }
     })
 }
 
@@ -400,4 +434,52 @@ pub extern "C" fn meter_peak() -> f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn meter_rms() -> f32 {
     STATE.with_borrow(|s| s.as_ref().map_or(0.0, |st| st.controls.meters.rms()))
+}
+
+/// Selects a runtime Rune Charm (`0` = Original Mix, `1` = Beatrify, `2` = Voice Overlay, `3` = Hostile Stall).
+#[unsafe(no_mangle)]
+pub extern "C" fn set_charm_mode(mode: u32) {
+    STATE.with_borrow_mut(|s| {
+        if let Some(st) = s {
+            st.charm.set_mode(CharmMode::from_code(mode));
+        }
+    });
+}
+
+/// Toggles the 50 ms clickless Original Mix bypass (`true` = Original Mix, `false` = active Charm).
+#[unsafe(no_mangle)]
+pub extern "C" fn set_charm_original_mix(bypass: bool) {
+    STATE.with_borrow_mut(|s| {
+        if let Some(st) = s {
+            st.charm.set_original_mix_bypass(bypass);
+        }
+    });
+}
+
+/// Current Rune Charm transport badge code (`0` = `ORIGINAL MIX`, `1` = `CHARM ACTIVE`, `2` = `CHARM SHED`).
+#[unsafe(no_mangle)]
+pub extern "C" fn charm_badge() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .map_or(0, |st| u32::from(st.charm.badge().code()))
+    })
+}
+
+/// Current `CharmQualityTier` code (`0` = Full, `1` = Reduced, `2` = ShedOverlays, `3` = BypassDsp).
+#[unsafe(no_mangle)]
+pub extern "C" fn charm_quality_tier() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .map_or(0, |st| st.charm.status().quality_tier as u32)
+    })
+}
+
+/// Count of audio blocks where `CharmHost` shed overlays or DSP to protect Tier-0 `.sasplay` playback.
+#[unsafe(no_mangle)]
+pub extern "C" fn charm_protected_blocks() -> u32 {
+    STATE.with_borrow(|s| {
+        s.as_ref().map_or(0, |st| {
+            u32::try_from(st.charm.status().protected_blocks).unwrap_or(u32::MAX)
+        })
+    })
 }
