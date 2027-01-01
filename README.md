@@ -22,6 +22,7 @@ This repository builds alone. The [workspace manifest](Cargo.toml) names Aetherg
 
 - **Simple Audio Playback:** Decodes WAV, AIFF, and QOA bytes via `scriptorium-codec`, plays gaplessly through `aethergate::Process` (`Offline`, `WebRunner`, or native OS backends), and applies `cantrips::gain::Gain` + `cantrips::limiter::Limiter` (`LimiterConfig::SAFETY`) + atomic peak/RMS meters.
 - **Songs of format version 2 and 3:** `song::open_song` takes the bytes of a `.sasplay` file, checks and decodes the whole song through `runepact-reader`, or refuses it with the format's code. Wayfinder's `JoinDirector` says what sounds at every frame: the scenes, their joins at the exact frames, the artist's Stay, the exit and the final silence. A song can also begin at a scene that the listener chooses (`starting_at`). At 0 dB the samples that come out are the song's own. A song is decoded when it opens, not while it plays: three minutes take about 33 MiB. In the browser, `minstrel-web` exposes `alloc_bytes`, `start_sasplay`, `free_bytes`, `scene_count`, `theme_of_scene`, `trigger_theme`, `stay`, `withdraw_stay`, `finish`, and `is_finished`. (`.sasplay` playback uses `runepact-reader`, `wayfinder::JoinDirector`, `aethergate`, and `cantrips::gain`/meters; `orrery-time`, `procession`, and `scriptorium-codec` are used in the timeline/clip engine modes.)
+- **Songs that play while they arrive:** `song::open_arriving_song` reads a song's directory and manifest, and gives an `ArrivingSong` for the audio thread and a `Loader` for a thread of your own. Where the sound is not there yet, the song waits in silence and goes on at the next frame. `minstrel-fetch` is the source for a song on a server: your app makes the HTTP requests. The native and the browser player in this repository still open the whole file first.
 - **Nonlinear Interactive & Autonomous Playback:** Drives `wayfinder::Director` across Themes $A, B, C$ and transition bridges with pre-entry pickups, post-exit tail fadeouts, and autonomous progression for passive listening.
 - **Platform scope:** the playback core and browser runner are developer targets. Check [Aethergate](https://github.com/signalsandsorcery/aethergate-audio-platform) for native device support.
 
@@ -71,7 +72,6 @@ while !controls.is_finished() {
 
 ## Not in it yet
 
-- **Songs that play while they load.** `open_song` takes the whole file. The player on the [music site](https://signalsandsorceryapi.com/) begins after the first part; it is another program.
 - **Several songs in one file,** with transitions between songs. The [format](https://github.com/signalsandsorcery/runepact-contract) does not have that yet either.
 
 ## Licence

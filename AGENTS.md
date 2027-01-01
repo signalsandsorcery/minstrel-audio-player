@@ -8,7 +8,7 @@ Read [README.md](README.md) first: it says what exists today and what is planned
 
 - **No unsafe code in the engine.** The web crate has only the exports a browser needs.
 - **The audio callback never allocates, frees, locks, waits or makes a system call.** Build what it needs beforehand and hand it over.
-- **The format belongs to its own repository.** Read bundles through `runepact`; do not parse one here.
+- **The format belongs to its own repository.** Read songs through `runepact-reader`; do not parse one here.
 - **Decisions belong to Wayfinder.** The player asks the director what comes next.
 - **A change comes with the test that fails without it.**
 
