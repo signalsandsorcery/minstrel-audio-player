@@ -38,7 +38,7 @@ pub struct PresentationClock {
     /// [`Self::audible_frame`] as time, in nanoseconds of audio. It runs on through a change of the sample rate.
     pub presentation_time_ns: u64,
     /// When the callback began, in nanoseconds: on the host's monotonic clock (`runecraft_rt::clock`), or in a browser
-    /// the time that the call was given.
+    /// and on Android the time that the call was given.
     pub host_ns: u64,
     /// The exact place in the song, and how it moves on from there.
     place: Place,

@@ -1202,13 +1202,13 @@ pub struct MinstrelProcess {
     entered: Option<(u64, ThemeId)>,
 }
 
-/// The host's monotonic clock now, where there is one; in a browser the host gives the time.
-#[cfg(not(target_arch = "wasm32"))]
+/// The host's monotonic clock now. In a browser and on Android the host gives the time.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn host_now(_given: u64) -> u64 {
     runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 fn host_now(given: u64) -> u64 {
     given
 }
