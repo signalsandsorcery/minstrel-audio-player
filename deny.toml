@@ -17,6 +17,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "https://github.com/signalsandsorcery/aethergate-audio-platform",
   "https://github.com/signalsandsorcery/cantrips-audio-dsp",
+  "https://github.com/signalsandsorcery/familiar-plugin-sdk",
   "https://github.com/signalsandsorcery/procession-timeline-engine",
   "https://github.com/signalsandsorcery/runepact-contract",
   "https://github.com/signalsandsorcery/scriptorium-audio-media",
