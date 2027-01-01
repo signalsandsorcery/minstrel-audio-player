@@ -24,6 +24,30 @@ pub enum AndroidOpenError {
     GenerationExhausted,
 }
 
+impl std::fmt::Display for AndroidOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Metadata(reason) => write!(f, "{reason}"),
+            Self::Read(error) => write!(f, "the song could not be read: {error}"),
+            Self::ByteLength => {
+                f.write_str("the song does not have the reported length. Ask for the file again")
+            }
+            Self::ByteDigest => {
+                f.write_str("the song does not have the reported digest. Ask for the file again")
+            }
+            Self::Package(error) => write!(f, "{error}"),
+            Self::SupersededCandidate => {
+                f.write_str("the player's song changed in the meantime. Prepare this one again")
+            }
+            Self::GenerationExhausted => {
+                f.write_str("this owner has no more generations. Create a new owner")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AndroidOpenError {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerGeneration(u64);
 
@@ -64,6 +88,22 @@ pub enum AndroidStreamError {
     SupersededOwner,
     Audio(AudioOpenError),
 }
+
+impl std::fmt::Display for AndroidStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SupersededAttempt => {
+                f.write_str("this attempt to open the stream is no longer the current one. Drop it")
+            }
+            Self::SupersededOwner => {
+                f.write_str("this song does not own the player any more. Leave the stream alone")
+            }
+            Self::Audio(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for AndroidStreamError {}
 
 pub struct PreparedAndroidSong {
     previous_owner: Option<OwnerGeneration>,
