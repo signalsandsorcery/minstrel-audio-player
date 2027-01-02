@@ -1146,7 +1146,8 @@ impl ArrangementBank {
         self.regions.insert(id, clip);
     }
 
-    /// Registers mixer controls for a `Procession` lane ID.
+    /// Registers mixer controls for a `Procession` lane ID. In the order of their IDs the registered lanes are the stems
+    /// of [`MinstrelControls::set_stem_gain`] and the like.
     pub fn insert_lane(&mut self, id: LaneId, control: Arc<StemControl>) {
         self.lanes.insert(id, control);
     }
@@ -1157,7 +1158,8 @@ struct ActiveArrangementRegion {
     lane: LaneId,
     region: RegionId,
     clip: Arc<AudioClip>,
-    control: Option<Arc<StemControl>>,
+    /// Its lane's stem and controls, if the lane is registered.
+    stem: Option<(usize, Arc<StemControl>)>,
     source_pos: usize,
     source_pos_frac: f64,
 }
@@ -2400,18 +2402,23 @@ impl MinstrelProcess {
     /// Turns each stem towards the level that the controls ask for now.
     fn turn_stems(&mut self) {
         let frames = level_ramp(self.host_rate);
-        let tracks = match &self.mode {
-            EngineMode::MultiStem { stems, .. } => stems.as_slice(),
-            _ => &[],
+        // A stem's own control, where the song gives it one.
+        let (tracks, lanes) = match &self.mode {
+            EngineMode::MultiStem { stems, .. } => (stems.as_slice(), None),
+            EngineMode::Arrangement { bank, .. } => (&[][..], Some(&bank.lanes)),
+            _ => (&[][..], None),
         };
-        let any_solo = tracks.iter().any(|stem| stem.control.is_solo());
+        let own = || {
+            let lanes = lanes.into_iter().flat_map(|lanes| lanes.values());
+            tracks.iter().map(|stem| &stem.control).chain(lanes)
+        };
+        let any_solo = own().any(|control| control.is_solo());
+        let mut own = own();
         for (idx, level) in self.stem_levels.iter_mut().enumerate() {
             // `w = 0` leaves a stem as loud as it is, `w = 1` ducks it all the way.
             let duck_w = self.controls.stem_duck_weight(idx).clamp(0.0, 1.0);
             let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
-            let track = tracks
-                .get(idx)
-                .map_or(1.0, |stem| track_level(&stem.control, any_solo));
+            let track = (own.next()).map_or(1.0, |control| track_level(control, any_solo));
             let to = if self.controls.is_stem_muted(idx) {
                 0.0
             } else {
@@ -3262,7 +3269,11 @@ impl MinstrelProcess {
                                         lane,
                                         region,
                                         clip: Arc::clone(clip),
-                                        control: bank.lanes.get(&lane).cloned(),
+                                        stem: (bank.lanes.iter().enumerate())
+                                            .find(|(_, (id, _))| **id == lane)
+                                            .map(|(stem, (_, control))| {
+                                                (stem, Arc::clone(control))
+                                            }),
                                         source_pos: sf.whole as usize,
                                         source_pos_frac: frac,
                                     });
@@ -3291,22 +3302,19 @@ impl MinstrelProcess {
 
                     let mut sum_l = 0.0f32;
                     let mut sum_r = 0.0f32;
-                    for (r_idx, r) in active.iter_mut().enumerate() {
-                        let (active_lane, g_base) = match &r.control {
-                            Some(ctrl) => {
-                                let enabled = if any_solo {
-                                    ctrl.is_solo()
-                                } else {
-                                    !ctrl.is_muted()
-                                };
-                                (enabled, ctrl.gain())
+                    for r in active.iter_mut() {
+                        let g = match &r.stem {
+                            Some((stem, control)) => {
+                                levels.at(*stem, i) * level_past_the_last(*stem, control, any_solo)
                             }
-                            None => (!any_solo, 1.0),
+                            // The one stem of a song without registered lanes is all of it.
+                            None if bank.lanes.is_empty() => levels.at(0, i),
+                            None if any_solo => 0.0,
+                            None => 1.0,
                         };
-                        let g = g_base * levels.at(r_idx, i);
                         let native = unity_rate
                             && (r.clip.sample_rate == 0 || r.clip.sample_rate == host_rate);
-                        if active_lane {
+                        if g != 0.0 {
                             let (sl, sr) = if native {
                                 r.clip.sample_stereo(r.source_pos)
                             } else {
