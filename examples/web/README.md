@@ -12,6 +12,14 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/web
 
 Then open <http://127.0.0.1:8080/>.
 
+## A song from a file
+
+`start_sasplay(ptr, len, loop_song)` opens the bytes of a `.sasplay` file and answers how many scenes it has, or 0 if it refuses the file.
+`start_sasplay_at_rate` also takes the rate of the page's `AudioContext`.
+
+Where a song has several sounds between two scenes, another one plays each time. `start_sasplay_seeded` takes a seed as its last
+argument: give it a new one from `crypto.getRandomValues`, or the first playing after every load of the page is the same.
+
 ## Scene requests are answered
 
 `{ type: 'theme', id }` is answered once, by the next rendered block:
