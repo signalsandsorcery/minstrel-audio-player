@@ -25,6 +25,8 @@
     .macros-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .5rem; font-size: .82rem; color: #b5bbcc; }
     .macros-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .65rem .85rem; }
     .macro-dial input[type="range"] { width: 100%; margin-top: .25rem; accent-color: #6af2c5; }
+    .steer label { justify-content: flex-start; gap: .5rem; margin-top: .6rem; }
+    .steer input[type="range"] { width: 100%; }
     .btn-sm { padding: .3rem .65rem; font-size: .78rem; }
   </style>
 </head>
@@ -70,6 +72,15 @@
     <button class="theme-btn" data-id="3" disabled>Theme C (G7)</button>
   </div>
 
+  <!-- A game that steers the music with one number: steer.mjs. -->
+  <div class="meter-wrap steer">
+    <label><input id="steers" type="checkbox" disabled /> A game chooses the theme</label>
+    <label for="danger">Danger in the game: <span id="danger-val">0%</span></label>
+    <input id="danger" type="range" min="0" max="100" value="0" disabled />
+    <label><input id="crashed" type="checkbox" disabled /> The game has crashed and says nothing</label>
+    <p class="sub" id="steer-says" role="status"></p>
+  </div>
+
   <div class="meter-wrap">
     <label><span>Master Gain (<span id="gain-val">0.0</span> dB)</span></label>
     <input id="gain" type="range" min="-36" max="6" step="0.5" value="0" style="width:100%" />
@@ -77,7 +88,9 @@
     <div class="bar-bg"><div id="peak-bar" class="bar-fill"></div></div>
   </div>
 
-  <script>
+  <script type="module">
+    import { mustAsk, steer } from './steer.mjs';
+
     let ctx, node, paused = false;
     const playBtn = document.getElementById('play-btn');
     const pauseBtn = document.getElementById('pause-btn');
@@ -200,6 +213,7 @@
         node.port.onmessage = ({ data }) => {
           if (data.type === 'charm') showCharm(heard = data);
           if (data.type === 'meters') {
+            if (!paused) showTheme(music = data);
             const db = data.peak > 1e-6 ? 20 * Math.log10(data.peak) : -100;
             document.getElementById('peak-txt').textContent = db > -99 ? `${db.toFixed(1)} dBFS` : '-inf dBFS';
             document.getElementById('peak-bar').style.width = `${Math.max(0, Math.min(100, (db + 48) / 48 * 100))}%`;
@@ -222,6 +236,7 @@
         charm.disabled = false;
         broken.disabled = false;
         themeBtns.forEach(b => b.disabled = false);
+        steers.disabled = false;
       }
       if (ctx.state === 'suspended') await ctx.resume();
       paused = false;
@@ -240,11 +255,42 @@
     themeBtns.forEach(btn => {
       btn.onclick = () => {
         if (!node) return;
-        themeBtns.forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+        // Somebody who chooses a theme goes before the game.
+        steers.checked = false;
+        steers.onchange();
         node.port.postMessage({ type: 'theme', id: Number(btn.dataset.id) });
       };
     });
+
+    // The theme that comes next, or else the one that plays. Only what the player says is shown.
+    let music;
+    const nameOf = id => themeBtns.find(b => Number(b.dataset.id) === id)?.textContent ?? '';
+    const showTheme = ({ theme, pending }) => {
+      themeBtns.forEach(b => b.classList.toggle('active', Number(b.dataset.id) === (pending >= 0 ? pending : theme)));
+      const says = steers.checked ? `${nameOf(theme)} plays. ${pending >= 0 ? `${nameOf(pending)} comes at the next bar.` : ''}` : '';
+      if (says !== steerSays.textContent) steerSays.textContent = says;
+    };
+
+    // A game in place of this slider would say its number in the same way: ten times a second, or whenever it likes.
+    const steers = document.getElementById('steers');
+    const danger = document.getElementById('danger');
+    const crashed = document.getElementById('crashed');
+    const steerSays = document.getElementById('steer-says');
+    let choose, last = performance.now();
+    danger.oninput = () => { document.getElementById('danger-val').textContent = `${danger.value}%`; };
+    steers.onchange = () => {
+      danger.disabled = crashed.disabled = !steers.checked;
+      crashed.checked = false;
+      choose = steer();
+    };
+    setInterval(() => {
+      const now = performance.now();
+      const seconds = (now - last) / 1000;
+      last = now; // a pause does not count
+      if (!steers.checked || !music || paused) return;
+      const wanted = choose(crashed.checked ? undefined : danger.value / 100, seconds) + 1;
+      if (mustAsk(wanted, music)) node.port.postMessage({ type: 'theme', id: wanted });
+    }, 100);
 
     document.getElementById('gain').oninput = (e) => {
       const db = Number(e.target.value);

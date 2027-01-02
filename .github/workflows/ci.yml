@@ -38,7 +38,7 @@ jobs:
       - run: cargo check -p minstrel-web --no-default-features --locked
       - run: cargo check -p minstrel-engine --no-default-features --locked --target wasm32-unknown-unknown
       - run: cargo build -p minstrel-web --locked --target wasm32-unknown-unknown
-      - run: node --test examples/web/worklet.test.mjs examples/web/player.test.mjs
+      - run: node --test examples/web/steer.test.mjs examples/web/worklet.test.mjs examples/web/player.test.mjs
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30

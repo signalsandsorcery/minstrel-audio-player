@@ -41,6 +41,27 @@ The page does not show these answers yet.
 `presentation_ptr()` then points to 10 doubles for the scene, the frame and the time that are heard now, for lyrics and
 lights. Their order is in `minstrel-web`'s source. The page does not draw with them yet.
 
+## Steer it with one number
+
+Turn on **A game chooses the theme** and move **Danger in the game**. A game knows when a fight begins and can ask for its scene directly: do
+that where you can. Where all it has is a number that moves, [`steer.mjs`](steer.mjs) makes scenes out of it. Copy it and change
+it; it is not a part of the player.
+
+| Setting | At first | Change it when |
+|---|---|---|
+| `edges` | 1/3 and 2/3 | The scenes should begin elsewhere. One edge fewer than there are scenes. |
+| `smooth` | 2 s | Short fights change the music and should not: try 8 s. Slow changes are heard later then. |
+| `margin` | 0.06 | The value trembles around an edge, and the music goes back and forth. |
+| `silence` | 10 s | The game may say nothing for longer than that. |
+
+- **Look again and again,** as the page does ten times a second, and ask when the scene wanted neither plays nor comes next. A game that asks
+  only when its wish changes loses a wish made during a transition (`SCENE_IN_TRANSITION`).
+- **A person goes before the game.** A press on a theme turns the steering off.
+- `{ type: 'meters', peak, rms, theme, pending }` comes about 20 times a second. `theme` is the scene playing and `pending` the one that
+  comes next (-1 for none).
+- This is for a piece that stays in its scene until it is asked, as the built-in one does. A song from a file goes on to its next scene
+  by itself.
+
 ## When the next scene comes
 
 Two exports say more about the scene that `pending_theme()` names, as of the last rendered block:
@@ -97,5 +118,6 @@ engine sets a Charm aside by itself. `badge` is 0 `ORIGINAL MIX`, 1 `CHARM ACTIV
 ten times the time a block allows, so the player sets it aside. The time is a made-up number: nothing holds the audio
 thread up. A player cannot interrupt a Charm that does, and one that took 50 ms would be heard as a gap.
 
+`node --test examples/web/steer.test.mjs` checks the rules of the slider.
 `node --test examples/web/worklet.test.mjs` checks the Charm messages with a stand-in for the engine.
-`node --test examples/web/player.test.mjs` checks requests, Stay and whole songs with the real one, so build it first.
+`node --test examples/web/player.test.mjs` checks requests, Stay, the slider and whole songs with the real one, so build it first.
