@@ -1,4 +1,4 @@
-//! A song that plays while it arrives sounds as the same song opened whole, with silence where it had to wait.
+//! A song that plays while it arrives sounds as the same song opened whole, with silence or a repeat where it had to wait.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -119,42 +119,49 @@ fn arrives_whole(bytes: &'static [u8]) {
 }
 
 #[test]
-fn it_waits_in_silence_and_goes_on_at_the_very_next_frame() {
+fn it_waits_and_goes_on_at_the_very_next_frame() {
     SONGS.into_iter().for_each(waits_and_goes_on);
 }
 
 fn waits_and_goes_on(bytes: &'static [u8]) {
     let whole = open_song(bytes).unwrap();
     // Behind the passage that could play again.
-    let (calls, stay) = (30_000, whole.song().stay.clone());
+    let (frames, stay) = (6_000 * CALL, whole.song().stay.clone());
     let from = stay.map_or(0, |stay| stay.frames.end as u64 + 2_000);
     let mut process = whole.start(Ending::StartOver, Arc::default());
     process.seek_frame(from);
-    let mut reference = Offline::new(RATE, 2, CALL as u32, Box::new(process));
-    let expected = render(&mut reference, calls);
+    let mut expected = vec![0.0; frames * 2];
+    process.render_interleaved(frames, 2, &mut expected);
 
     let (song, mut loader) = arriving(bytes);
     let mut process = song.start(Ending::StartOver, Arc::default());
     process.seek_frame(from);
-    let mut offline = Offline::new(RATE, 2, CALL as u32, Box::new(process));
     let mut played = Vec::new();
-    let (mut waits, mut random) = (0, 7u32);
-    for _ in 0..calls {
+    let mut random = 7u32;
+    for _ in 0..frames {
         random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         // Half as fast as it is played.
-        if random >> 26 == 0 {
+        if random >> 19 == 0 {
             loader.step().unwrap();
         }
-        let before = song.waited();
-        let out = render(&mut offline, 1);
-        let silent = (song.waited() - before) as usize;
-        waits += usize::from(silent != 0);
-        assert_eq!(song.waits(), silent != 0);
-        let (sound, rest) = out.split_at((CALL - silent) * 2);
-        assert!(rest.iter().all(|s| *s == 0.0));
-        played.extend_from_slice(sound);
+        let (waited, stood) = (song.waited(), song.stood());
+        let mut out = [0.0; 2];
+        process.render_interleaved(1, 2, &mut out);
+        let silent = song.waited() != waited;
+        assert_eq!(song.waits(), silent);
+        if silent {
+            assert_eq!(out, [0.0; 2]);
+        }
+        // What plays again is not the song going on.
+        if song.stood() == stood {
+            played.extend_from_slice(&out);
+        }
     }
-    assert!(waits > 400, "it hardly waited: {waits}");
+    assert!(
+        song.waited() > 20_000,
+        "it hardly waited: {}",
+        song.waited()
+    );
     assert!(played.len() > 48_000, "it hardly played");
     assert!(played == expected[..played.len()]);
 }

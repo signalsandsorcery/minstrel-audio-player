@@ -663,18 +663,20 @@ struct Arrival {
     /// The sound of each scene, and of each join by its [`BridgeId`].
     scenes: Box<[usize]>,
     joins: Box<[usize]>,
+    /// From Bar 1 of each scene to its musical end, without what rings on after that.
+    sections: Box<[(usize, usize)]>,
     /// The sound that plays and its block, or [`NONE`]. The loader reads this and the next two one by one: a mixture of two
     /// moments makes it load a block in another order, and nothing worse.
     now: AtomicU64,
     /// The scene that plays, or that the join leads to, and the scene after it.
     scene: AtomicU64,
     after: AtomicU64,
-    /// The sound of the join between those two that plays the next time.
+    /// The sound of the join between those two that plays the next time, or of the song's end.
     join: AtomicU64,
     waits: AtomicBool,
     /// Frames of silence played because the sound was not there.
     waited: AtomicU64,
-    /// A prepared passage plays again now because the next scene is not there, and how often one has.
+    /// A passage or a scene plays again now because the next scene is not there, and how often one has.
     repeats: AtomicBool,
     repeated: AtomicU64,
     /// Frames in which the song did not go on: silence and such repeats.
@@ -711,9 +713,12 @@ impl Arrival {
 /// when what follows is there, or will be in time if the song goes on arriving as it has: the rest of the scene, the join, and
 /// the next scene up to the end of its own such passage, or whole. In time means with a tenth to spare, at the slower of two
 /// speeds: since the start, and in the last 2 seconds. Until then the passage plays again, and each time it ends the song looks
-/// once more. That uses up no Stay and changes no request; the song itself stands still at the passage's end. Anywhere else, and
-/// where a line gets slower just before the song goes on or after it, the song never makes up a loop: where the
-/// sound is not there yet it plays silence, the song stands still, and it goes on at the very next frame. How a song of one
+/// once more. That uses up no Stay and changes no request; the song itself stands still at the passage's end.
+///
+/// A scene without such a passage, or behind it, is looked at in the same way one frame before the song can leave it. If what follows
+/// is late, all of the scene plays again: on to its musical end, from Bar 1, and to that frame, where the song looks once more.
+/// Where that is not possible, since not all of the scene is here or its own sound is late, the song plays silence, stands
+/// still, and goes on at the very next frame. How a song of one
 /// scene meets itself depends on all of that scene; if it is not known in time, the song stands still there too. All of the
 /// decoded song is kept, as an opened [`PlayableSong`] is.
 #[derive(Debug)]
@@ -802,6 +807,12 @@ pub fn open_arriving_song<R: ReadAt>(
     let arrival = Arc::new(Arrival {
         scenes: scenes.clone().map(|s| s.entry_index).collect(),
         joins: joins.into(),
+        sections: (scenes.clone())
+            .map(|s| {
+                let end = (s.frames as usize).saturating_sub(s.tail_frames());
+                (s.pickup_frames().min(end), end)
+            })
+            .collect(),
         sounds: sounds.into(),
         now: AtomicU64::new(NONE),
         scene: AtomicU64::new(NONE),
@@ -923,17 +934,17 @@ impl ArrivingSong {
         self.arrival.waited.load(Ordering::Relaxed)
     }
 
-    /// Whether a passage plays again now because what follows is not there yet.
+    /// Whether a passage or a scene plays again now because what follows is not there yet.
     pub fn repeats(&self) -> bool {
         self.arrival.repeats.load(Ordering::Relaxed)
     }
 
-    /// Frames in which the song did not go on so far: those of [`Self::waited`], and passages that played again.
+    /// Frames in which the song did not go on so far: those of [`Self::waited`], and what played again.
     pub fn stood(&self) -> u64 {
         self.arrival.stood.load(Ordering::Relaxed)
     }
 
-    /// How many times a passage has played again for that reason.
+    /// How many times a passage or a scene has played again for that reason.
     pub fn repeated(&self) -> u64 {
         self.arrival.repeated.load(Ordering::Relaxed)
     }
@@ -1134,7 +1145,8 @@ pub(crate) struct SongPlayer {
     changes: Vec<(u64, ThemeId)>,
     /// Whether the song stood still at the end of the last block because it has not arrived.
     waiting: bool,
-    /// The next frame of the passage that plays again while the song stands still at its end.
+    /// The next frame of what plays again while the song stands still: of a passage, at its end, or of the whole scene, one
+    /// frame before the song can leave it.
     again: Option<usize>,
     /// Frames of the song at the end of the last block, after it last stood still.
     run: usize,
@@ -1148,6 +1160,14 @@ pub(crate) struct SongPlayer {
     at_loop: bool,
     /// The last jump went over that point. It is made again when it is known.
     jump: bool,
+}
+
+/// What plays again while the song stands still at frame `home` of the scene: from there to `end`, from `start`, and to `home`.
+/// A prepared passage ends where the song stands.
+struct Refrain {
+    start: usize,
+    end: usize,
+    home: usize,
 }
 
 /// How fast a song arrives, in frames that came per frame that was rendered.
@@ -1289,6 +1309,45 @@ impl SongPlayer {
         std::mem::take(&mut self.went_on)
     }
 
+    /// The join by which the song leaves this scene, as far as is known now.
+    fn way_out(&self, spec: &PlaceSpec) -> Option<FrameJoin> {
+        let now = self.director.snapshot();
+        match now.pending_theme {
+            Some(next) => self.director.next_join(spec.id, next),
+            None if now.pending_end => spec.end,
+            None => Some(spec.seam),
+        }
+    }
+
+    /// What plays again if what follows frame `at` of `place` is late there, or for a frame before that the next such place.
+    fn refrain(&self, arrival: &Arrival, place: ThemeId, at: usize) -> Option<Refrain> {
+        let spec = self.director.graph().place(place)?;
+        if let Some(passage) = spec.stay.filter(|p| p.leave_frame >= at as u64) {
+            let end = passage.leave_frame as usize;
+            return Some(Refrain {
+                start: passage.enter_frame as usize,
+                end,
+                home: end,
+            });
+        }
+        let scene = self.scenes[place.0 as usize];
+        let (start, end) = arrival.sections[scene];
+        // While it plays again, a request can change the way out, and not where the song stands.
+        let home = if self.again.is_some() {
+            at
+        } else {
+            // Before the scene's own ways on, too: a listener can still take a request back.
+            let ways = [self.way_out(spec), Some(spec.seam), spec.end];
+            let leave = ways.iter().flatten().map(|join| join.leave_frame).min();
+            end.min(leave? as usize).checked_sub(1)?
+        };
+        // The step at its start is gone before the song goes on.
+        if home < at || home < start + SEAM_FRAMES {
+            return None;
+        }
+        Some(Refrain { start, end, home })
+    }
+
     /// Whether all that follows the passage is there or will be in time: to the end of this scene's pass, the join, and the next
     /// scene to its own safe point. Nothing may come later than it is played.
     fn follows(&self, arrival: &Arrival, place: ThemeId, from: u64) -> bool {
@@ -1297,11 +1356,12 @@ impl SongPlayer {
             return true;
         };
         let sound = |place: ThemeId| arrival.scenes[self.scenes[place.0 as usize]];
-        let (join, next) = match now.pending_theme {
-            Some(next) => (self.director.next_join(place, next), graph.place(next)),
-            None if now.pending_end => (spec.end, None),
-            None => (Some(spec.seam), Some(spec)),
+        let next = match now.pending_theme {
+            Some(next) => graph.place(next),
+            None if now.pending_end => None,
+            None => Some(spec),
         };
+        let join = self.way_out(spec);
         // A loop that is not known yet counts as its fade: that is there once all of the scene is.
         let leave = join.map_or(spec.frames, |join| join.leave_frame);
         let clip = join.and_then(|join| join.clip);
@@ -1343,8 +1403,8 @@ impl SongPlayer {
         true
     }
 
-    /// At the end of a prepared passage whose song has not arrived further: plays it again, for at most the rest of the
-    /// block. Gives the frames played; 0 when the song goes on.
+    /// Where the song may stand still and what follows has not arrived: plays the passage or the scene again, for at most the
+    /// rest of the block. Gives the frames played; 0 when the song goes on.
     fn play_again(&mut self, left: &mut [f32], right: &mut [f32]) -> usize {
         let SongBacking::Arriving(arrival) = &self.backing else {
             return 0;
@@ -1352,33 +1412,53 @@ impl SongPlayer {
         let Some((SegmentRef::Theme(place), at)) = self.sounds else {
             return 0;
         };
-        let passage = self.director.graph().place(place).and_then(|p| p.stay);
-        let Some(passage) = passage.filter(|p| p.leave_frame == at as u64) else {
+        let refrain = self.refrain(arrival, place, at);
+        let Some(Refrain { start, end, home }) = refrain.filter(|r| r.home == at) else {
             return 0;
         };
-        let (start, end) = (passage.enter_frame as usize, at);
+        let sound = arrival.scenes[self.scenes[place.0 as usize]];
         let from = match self.again {
-            Some(from) if from < end => from,
+            Some(from) if from != home => from,
             _ if self.follows(arrival, place, at as u64) => {
                 self.went_on |= self.again.take().is_some();
-                arrival.repeats.store(false, Ordering::Relaxed);
                 return 0;
             }
             _ => {
-                arrival.repeats.store(true, Ordering::Relaxed);
+                // After a jump into the scene its start may not be here.
+                let blocks = &arrival.sounds[sound].blocks[start / BLOCK..end.div_ceil(BLOCK)];
+                if blocks.iter().any(|block| block.get().is_none()) {
+                    self.again = None;
+                    return 0;
+                }
                 arrival.repeated.fetch_add(1, Ordering::Relaxed);
-                start
+                if home == end { start } else { home }
             }
         };
-        // All of it was there when it played.
-        let sound = arrival.scenes[self.scenes[place.0 as usize]];
         let Some(frames) = arrival.ready(sound, from) else {
             return 0;
         };
-        let count = frames.len().min(end - from).min(left.len());
+        let to = if from < home { home } else { end };
+        let count = frames.len().min(to - from).min(left.len());
         copy(&frames[..count], left, right);
+        if home != end && from < start + SEAM_FRAMES {
+            // A scene need not meet itself: the step from its end to its start goes away little by little.
+            let edge = |at: usize| arrival.ready(sound, at).map_or([0; 2], |frames| frames[0]);
+            let (last, first) = (edge(end - 1), edge(start));
+            for (side, out) in [left, right].into_iter().enumerate() {
+                let step = (f32::from(last[side]) - f32::from(first[side])) / 32_768.0;
+                for (i, sample) in (from - start..SEAM_FRAMES).zip(&mut out[..count]) {
+                    let rest = 1.0 - (i + 1) as f32 / SEAM_FRAMES as f32;
+                    *sample = (*sample + step * rest).clamp(-1.0, 1.0);
+                }
+            }
+        }
         arrival.stood.fetch_add(count as u64, Ordering::Relaxed);
-        self.again = Some(from + count);
+        let next = from + count;
+        self.again = Some(if next == end && home != end {
+            start
+        } else {
+            next
+        });
         count
     }
 
@@ -1526,13 +1606,12 @@ impl SongPlayer {
             let change = self.director.next_change().unwrap_or(u64::MAX);
             let room = (left.len() - done) as u64;
             let mut count = room.min(change.saturating_sub(self.frame)).max(1) as usize;
-            if matches!(self.backing, SongBacking::Arriving(_))
+            if let SongBacking::Arriving(arrival) = &self.backing
                 && let Some((SegmentRef::Theme(place), at)) = self.sounds
-                && let Some(passage) = self.director.graph().place(place).and_then(|p| p.stay)
-                && let Some(ahead) = passage.leave_frame.checked_sub(at as u64)
-                && ahead > 0
+                && let Some(refrain) = self.refrain(arrival, place, at)
+                && refrain.home > at
             {
-                count = count.min(ahead as usize);
+                count = count.min(refrain.home - at);
             }
             if let Some((segment, at)) = &mut self.sounds {
                 match &mut self.backing {
@@ -1627,13 +1706,15 @@ impl SongPlayer {
                 .after
                 .store(to.map_or(NONE, scene), Ordering::Relaxed);
             let next = |to| self.director.next_join(state.current_theme, to);
-            let join = to.and_then(next).and_then(|join| join.clip);
+            let end = place.filter(|_| state.pending_end).and_then(|p| p.end);
+            let join = to.and_then(next).or(end).and_then(|join| join.clip);
             let sound = |(clip, _): (BridgeId, u64)| arrival.joins[clip.0 as usize] as u64;
             arrival
                 .join
                 .store(join.map_or(NONE, sound), Ordering::Relaxed);
             let waits = self.waiting && self.again.is_none();
             arrival.waits.store(waits, Ordering::Relaxed);
+            (arrival.repeats).store(self.again.is_some(), Ordering::Relaxed);
         }
         let coming = self.director.pending();
         controls.publish(

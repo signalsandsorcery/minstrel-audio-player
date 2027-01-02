@@ -101,6 +101,22 @@ fn the_callback_of_a_song_allocates_nothing() {
     assert!(song.waited() > 0 && song.waited() < 20_000 * 128);
     assert_eq!(allocated, 0);
 
+    // A scene that plays again as a whole, since the one that was asked for does not come.
+    let bytes = one_scene::song(&one_scene::ramp(60_000), None, true);
+    let (song, mut loader) = open_arriving_song(&bytes[..], &PHONE).unwrap();
+    while song.loaded().0 < 60_000 {
+        loader.step().unwrap();
+    }
+    let controls = Arc::new(MinstrelControls::default());
+    controls.request_theme(song.theme(1).unwrap());
+    let process = song.start(Ending::StartOver, Arc::clone(&controls));
+    let mut offline = Offline::new(RATE, 2, 128, Box::new(process));
+    offline.render(&mut block);
+    let before = allocation_count();
+    (0..2_000).for_each(|_| offline.render(&mut block));
+    assert_eq!(allocation_count() - before, 0);
+    assert!(song.repeated() > 2, "{}", song.repeated());
+
     // One scene alone: how it meets itself becomes known while it plays, or stands still, or has to jump.
     for sound in [one_scene::ramp(60_000), one_scene::noise(60_000)] {
         let bytes = one_scene::song(&sound, None, true);

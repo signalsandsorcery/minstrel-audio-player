@@ -62,7 +62,7 @@ fn whatever_is_asked_and_however_it_arrives_it_is_the_song_opened_whole() {
         (ramp(4_096 * 3 + 100), true),
     ]
     .map(|(sound, beside)| song(&sound, None, beside));
-    let (mut stood, mut answers, mut jumps) = (0, 0, 0);
+    let (mut stood, mut repeated, mut answers, mut jumps) = (0, 0, 0, 0);
     for seed in 0..150 {
         let mut dice = Dice(seed);
         let bytes = &songs[seed as usize % songs.len()];
@@ -74,7 +74,7 @@ fn whatever_is_asked_and_however_it_arrives_it_is_the_song_opened_whole() {
         let mut got = song.start(ending, Arc::clone(&other));
         // One block of the loader in so many frames: from half as fast as it is played to ten times as fast.
         let every = 400 + dice.roll(8_000);
-        let (mut due, mut asked) = (0, false);
+        let (mut due, mut asked, mut jumped) = (0, false, false);
         let mut heard = 0;
         while heard < 200_000 {
             let frames = 1 + dice.roll(1_500) as usize;
@@ -100,37 +100,47 @@ fn whatever_is_asked_and_however_it_arrives_it_is_the_song_opened_whole() {
                 }
             } else if !asked && dice.roll(150) == 0 {
                 jumps += 1;
+                jumped = true;
                 let to = dice.roll(200_000);
                 expected.seek_frame(to);
                 got.seek_frame(to);
             }
-            let before = song.waited();
+            let (waited, before, repeating) = (song.waited(), song.stood(), song.repeats());
+            let jumped = std::mem::take(&mut jumped);
             let out = render(&mut got, frames);
-            let silent = (song.waited() - before) as usize;
+            let silent = (song.waited() - waited) as usize;
+            // The scene played again: not the song going on, at the start of these frames or at their end.
+            let again = (song.stood() - before) as usize - silent;
             stood += usize::from(silent > 0);
             assert_eq!(song.waits(), silent > 0);
             let (sound, rest) = out.split_at((frames - silent) * 2);
             assert!(rest.iter().all(|s| *s == 0.0));
-            if silent < frames {
-                let as_ever = render(&mut expected, frames - silent);
+            let own = frames - silent - again;
+            let sound = if repeating && !jumped {
+                &sound[again * 2..]
+            } else {
+                &sound[..own * 2]
+            };
+            if own > 0 {
+                let as_ever = render(&mut expected, own);
                 assert!(as_ever == sound, "{seed} at {heard}");
                 asked = false;
             }
             // Where it stands still it has already taken what the other takes with the next frame.
-            if silent == 0 {
+            if silent + again == 0 {
                 assert_eq!(one.current_theme(), other.current_theme(), "{seed}");
                 assert_eq!(one.pending_change(), other.pending_change(), "{seed}");
                 assert_eq!(one.is_finished(), other.is_finished(), "{seed}");
             }
             heard += frames;
         }
-        assert_eq!(song.repeated(), 0);
+        repeated += song.repeated();
         while loader.step().unwrap() {}
         assert_eq!(song.loaded().0, song.loaded().1);
     }
     assert!(
-        stood > 1_000 && answers > 1_000 && jumps > 50,
-        "{stood} {answers} {jumps}"
+        stood > 1_000 && repeated > 5 && answers > 1_000 && jumps > 50,
+        "{stood} {repeated} {answers} {jumps}"
     );
 }
 
