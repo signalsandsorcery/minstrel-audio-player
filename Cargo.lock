@@ -529,7 +529,7 @@ dependencies = [
 [[package]]
 name = "runepact"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade#9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade"
 dependencies = [
  "serde",
  "serde_json",
@@ -538,7 +538,7 @@ dependencies = [
 [[package]]
 name = "runepact-container"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade#9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade"
 dependencies = [
  "runepact-core",
  "serde_json",
@@ -548,7 +548,7 @@ dependencies = [
 [[package]]
 name = "runepact-core"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade#9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade"
 dependencies = [
  "serde",
  "serde_json",
@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "runepact-reader"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade#9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade"
 dependencies = [
  "runepact-container",
  "runepact-core",
@@ -570,7 +570,7 @@ dependencies = [
 [[package]]
 name = "runepact-writer"
 version = "0.1.0"
-source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=791294f91305229aa7edd3a41fdaf47a99b99d37#791294f91305229aa7edd3a41fdaf47a99b99d37"
+source = "git+https://github.com/signalsandsorcery/runepact-contract?rev=9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade#9ea67ab8b05a77f594ee8fa5e8ab0dca2c383ade"
 dependencies = [
  "runepact-reader",
  "scriptorium-codec",

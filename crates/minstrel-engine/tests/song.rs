@@ -72,6 +72,20 @@ fn a_song_plays_whole_and_ends() {
     }
 }
 
+/// Two scenes at 89 BPM with a four-bar bridge between them, made with the format's own packer
+/// (`conformance/generator/large_archive.py`, `--bridges`): longer than any transition of a plain song may be.
+#[test]
+fn a_bridge_longer_than_half_a_million_frames_plays_whole() {
+    let song = open_song(include_bytes!("long-bridge.sasplay")).unwrap();
+    let bridge = song.song().join(Some(0), Some(1)).unwrap();
+    assert_eq!(bridge.clip.samples().len() / 2, 517_753);
+    let whole = expected(&song, &song.song().order, None, true);
+    let mut listener = Listener::new(&song, Ending::Stop, 441);
+    listener.hear_to(whole.len() / 2);
+    same(&listener.heard, &whole);
+    assert!(listener.controls.is_finished());
+}
+
 #[test]
 fn a_song_that_starts_over_ends_when_asked() {
     let song = song();
