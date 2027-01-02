@@ -265,3 +265,48 @@ fn a_saved_playing_goes_on_with_the_same_sounds() {
         );
     }
 }
+
+/// `long-takes.sasplay` is a version 3 song as Signals & Sorcery Studio writes it, at 89 BPM: two sounds of four bars from
+/// its first scene to its second, and two back. Each is longer than any transition of a plain song may be.
+#[test]
+fn four_bar_sounds_of_a_slow_song_take_turns_and_play_whole() {
+    /// Four bars at 89 BPM, and the 506 frames in which the scene before it and the one after it fade.
+    const WHOLE: usize = 517_753;
+    let bytes = include_bytes!("long-takes.sasplay");
+    let song = open_song(bytes).unwrap();
+    for (from, to) in [(0, 1), (1, 0)] {
+        let first = song.song().join(Some(from), Some(to)).unwrap();
+        let others = song.song().alternates(Some(from), Some(to));
+        assert_eq!(others.len(), 1);
+        for join in [first, &others[0]] {
+            assert!(join.clip.frames() >= WHOLE, "{}", join.clip.frames());
+        }
+    }
+    let mut firsts = BTreeSet::new();
+    for seed in 0..8 {
+        // The song goes round through its third scene: the way from the first scene to the second comes four times.
+        let heard = hear(&song, seed, 3_800_000);
+        let long: Vec<(i32, usize)> = parts(&heard)
+            .into_iter()
+            .filter(|(value, frames)| (4001..=4002).contains(value) && *frames > 1)
+            .collect();
+        assert!(long.len() >= 4, "{seed}: {long:?}");
+        assert!(
+            long[..3].iter().all(|part| part.1 > WHOLE - 1_100),
+            "{seed}: {long:?}"
+        );
+        assert!(
+            long.windows(2).all(|two| two[0].0 != two[1].0),
+            "{seed}: {long:?}"
+        );
+        firsts.insert(long[0].0);
+
+        let streaming = open_streaming_song(bytes.to_vec(), 64 * 1024).unwrap();
+        let mut process = streaming.into_process_seeded(Ending::StartOver, Arc::default(), seed);
+        assert!(
+            render(&mut process, 1_408_000) == heard[..1_408_000],
+            "{seed}: streaming"
+        );
+    }
+    assert_eq!(firsts.len(), 2);
+}
