@@ -1256,6 +1256,121 @@ fn entered(
     (now != before).then(|| (first.unwrap_or(start).max(start), now))
 }
 
+/// How long a stem takes to its new level, in frames: 20 ms. In one jump the change would be heard as a click.
+fn level_ramp(host_rate: u32) -> u32 {
+    (host_rate / 50).max(1)
+}
+
+/// A level on its way to another one, in a straight line over a number of frames. At rest it is exactly `to`.
+#[derive(Clone, Copy)]
+struct Ramp {
+    from: f32,
+    to: f32,
+    /// The length, and how many of its frames were rendered in the blocks before.
+    frames: u32,
+    done: u32,
+}
+
+impl Ramp {
+    const fn at_rest(level: f32) -> Self {
+        Self {
+            from: level,
+            to: level,
+            frames: 0,
+            done: 0,
+        }
+    }
+
+    fn rests(&self) -> bool {
+        self.done >= self.frames
+    }
+
+    /// The level after `n` more frames.
+    fn after(&self, n: u32) -> f32 {
+        let at = self.done.saturating_add(n);
+        if at >= self.frames {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * (at as f32 / self.frames as f32)
+        }
+    }
+
+    /// Turns towards `to` from the level of the last frame that was rendered.
+    fn turn_to(&mut self, to: f32, frames: u32) {
+        if to != self.to {
+            *self = Self {
+                from: self.after(0),
+                to,
+                frames,
+                done: 0,
+            };
+        }
+    }
+
+    fn rendered(&mut self, frames: usize) {
+        self.done = self
+            .done
+            .saturating_add(u32::try_from(frames).unwrap_or(u32::MAX));
+    }
+}
+
+/// The level of each stem in one block: what the controls say, times what the song's macros say.
+struct StemLevels {
+    controls: [Ramp; MAX_STEMS],
+    macros: [Ramp; MAX_STEMS],
+    rest: bool,
+    /// The levels of a block in which none moves.
+    steady: [f32; MAX_STEMS],
+}
+
+impl StemLevels {
+    fn new(controls: &[Ramp; MAX_STEMS], macros: &[Ramp; MAX_STEMS]) -> Self {
+        Self {
+            controls: *controls,
+            macros: *macros,
+            rest: controls.iter().chain(macros).all(Ramp::rests),
+            steady: core::array::from_fn(|stem| controls[stem].to * macros[stem].to),
+        }
+    }
+
+    /// The level of `stem` at frame `i` of the block. Those past the last one that can be set are as they are.
+    #[inline]
+    fn at(&self, stem: usize, i: usize) -> f32 {
+        if stem >= MAX_STEMS {
+            1.0
+        } else if self.rest {
+            self.steady[stem]
+        } else {
+            let n = (i as u32).saturating_add(1);
+            self.controls[stem].after(n) * self.macros[stem].after(n)
+        }
+    }
+
+    /// Whether `stem` is silent for the whole block.
+    fn silent(&self, stem: usize) -> bool {
+        self.rest && stem < MAX_STEMS && self.steady[stem] == 0.0
+    }
+}
+
+/// How loud a track is by its own control, where `any_solo` says whether one of them all plays alone.
+fn track_level(control: &StemControl, any_solo: bool) -> f32 {
+    let heard = if any_solo {
+        control.is_solo()
+    } else {
+        !control.is_muted()
+    };
+    if heard { control.gain() } else { 0.0 }
+}
+
+/// The same for a track that no level can be set for: the others have it in theirs ([`MinstrelProcess::turn_stems`]).
+fn level_past_the_last(stem: usize, control: &StemControl, any_solo: bool) -> f32 {
+    if stem < MAX_STEMS {
+        1.0
+    } else {
+        track_level(control, any_solo)
+    }
+}
+
 /// Audio-thread `aethergate::Process` for Minstrel.
 pub struct MinstrelProcess {
     mode: EngineMode,
@@ -1277,7 +1392,12 @@ pub struct MinstrelProcess {
     last_stem_r: [f32; MAX_STEMS],
     current_playback_rate: f64,
     current_duck_lin: f32,
-    rtpc_stem_gains: [f32; MAX_STEMS],
+    /// The level of each stem by the controls: its gain, mute and solo, and the ducking.
+    stem_levels: [Ramp; MAX_STEMS],
+    /// The level of each stem by the song's macros.
+    macro_levels: [Ramp; MAX_STEMS],
+    /// Whether something was rendered: what the controls say before that is where the song begins, and not a change.
+    begun: bool,
     last_seek_seq: u32,
     clock: AudioClock,
     /// The device's latency, as its grant reports it.
@@ -1356,7 +1476,9 @@ impl MinstrelProcess {
             last_stem_r: [0.0; MAX_STEMS],
             current_playback_rate: rate_mult,
             current_duck_lin: duck_lin,
-            rtpc_stem_gains: [1.0; MAX_STEMS],
+            stem_levels: [Ramp::at_rest(1.0); MAX_STEMS],
+            macro_levels: [Ramp::at_rest(1.0); MAX_STEMS],
+            begun: false,
             last_seek_seq,
             clock: AudioClock::new(host_rate),
             device_latency: LatencyReport::default(),
@@ -2052,8 +2174,8 @@ impl MinstrelProcess {
         out.extend_from_slice(b"MNST");
         out.push(1u8);
         out.extend_from_slice(&self.current_playback_rate.to_le_bytes());
-        for g in &self.rtpc_stem_gains {
-            out.extend_from_slice(&g.to_le_bytes());
+        for level in &self.macro_levels {
+            out.extend_from_slice(&level.to.to_le_bytes());
         }
         match &self.mode {
             EngineMode::Linear {
@@ -2271,29 +2393,36 @@ impl MinstrelProcess {
         self.song_resampler.reset();
         self.current_playback_rate = saved_rate;
         self.controls.set_playback_rate(saved_rate as f32);
-        self.rtpc_stem_gains = saved_rtpc;
+        self.macro_levels = saved_rtpc.map(Ramp::at_rest);
         Ok(())
     }
 
-    #[inline]
-    fn effective_stem_gain(&self, stem_idx: usize, base_gain: f32) -> f32 {
-        if stem_idx < MAX_STEMS && self.controls.is_stem_muted(stem_idx) {
-            return 0.0;
+    /// Turns each stem towards the level that the controls ask for now.
+    fn turn_stems(&mut self) {
+        let frames = level_ramp(self.host_rate);
+        let tracks = match &self.mode {
+            EngineMode::MultiStem { stems, .. } => stems.as_slice(),
+            _ => &[],
+        };
+        let any_solo = tracks.iter().any(|stem| stem.control.is_solo());
+        for (idx, level) in self.stem_levels.iter_mut().enumerate() {
+            // `w = 0` leaves a stem as loud as it is, `w = 1` ducks it all the way.
+            let duck_w = self.controls.stem_duck_weight(idx).clamp(0.0, 1.0);
+            let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
+            let track = tracks
+                .get(idx)
+                .map_or(1.0, |stem| track_level(&stem.control, any_solo));
+            let to = if self.controls.is_stem_muted(idx) {
+                0.0
+            } else {
+                track * self.controls.stem_gain(idx).clamp(0.0, 2.0) * duck
+            };
+            if self.begun {
+                level.turn_to(to, frames);
+            } else {
+                *level = Ramp::at_rest(to);
+            }
         }
-        let ctrl_g = if stem_idx < MAX_STEMS {
-            self.controls.stem_gain(stem_idx).clamp(0.0, 2.0)
-        } else {
-            1.0
-        };
-        let rtpc_g = self.rtpc_stem_gains.get(stem_idx).copied().unwrap_or(1.0);
-        let duck_w = if stem_idx < MAX_STEMS {
-            self.controls.stem_duck_weight(stem_idx).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        // Interpolate linear duck attenuation by stem duck weight (`w = 0` -> 1.0, `w = 1` -> `current_duck_lin`).
-        let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
-        base_gain * ctrl_g * rtpc_g * duck
     }
 
     fn update_block_envelopes(&mut self) -> bool {
@@ -2386,11 +2515,16 @@ impl MinstrelProcess {
         let host_rate = self.host_rate.max(1);
         let rate_mult = self.current_playback_rate;
 
-        // Precompute per-stem effective gains before mutably borrowing `self.mode`.
-        let mut stem_gains = [0.0f32; MAX_STEMS];
-        for (idx, g) in stem_gains.iter_mut().enumerate() {
-            *g = self.effective_stem_gain(idx, 1.0);
+        // A mode of one bus turns them when it is rendered as stereo.
+        let one_bus = !matches!(
+            self.mode,
+            EngineMode::MultiStem { .. } | EngineMode::Interactive { .. }
+        );
+        if !one_bus {
+            self.turn_stems();
         }
+        let begun = core::mem::replace(&mut self.begun, true);
+        let mut levels = StemLevels::new(&self.stem_levels, &self.macro_levels);
 
         match &mut self.mode {
             EngineMode::MultiStem {
@@ -2426,16 +2560,11 @@ impl MinstrelProcess {
                         if i * 2 + 1 >= bus.len() {
                             continue;
                         }
-                        let active = if any_solo {
-                            stem.control.is_solo()
-                        } else {
-                            !stem.control.is_muted()
-                        };
-                        if !active {
+                        if levels.silent(s_idx) {
                             continue;
                         }
-                        let g = stem.control.gain()
-                            * stem_gains.get(s_idx).copied().unwrap_or(1.0)
+                        let g = levels.at(s_idx, i)
+                            * level_past_the_last(s_idx, &stem.control, any_solo)
                             * p_env;
                         let sr = stem.clip.sample_rate.max(1) as f64;
                         let src_pos = *frac_cursor * (sr / host_rate as f64);
@@ -2455,6 +2584,7 @@ impl MinstrelProcess {
                 frame_cursor,
             } => {
                 // Drain pending macros into director before advancing.
+                let ramp = (f64::from(level_ramp(host_rate)) * rate_mult).round() as u64;
                 let dirty = self.controls.macro_dirty_mask.swap(0, Ordering::AcqRel);
                 if dirty != 0 {
                     for (m_idx, bits) in
@@ -2463,7 +2593,7 @@ impl MinstrelProcess {
                         if (dirty & (1u32 << m_idx)) != 0 {
                             let val = f32::from_bits(bits.load(Ordering::Relaxed));
                             let _ =
-                                director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, 0);
+                                director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, ramp);
                         }
                     }
                 }
@@ -2527,23 +2657,24 @@ impl MinstrelProcess {
                             target_node,
                             param_index: 0,
                             value,
+                            ramp_frames,
                             ..
                         } if (target_node as usize) < MAX_STEMS && value.is_finite() => {
-                            self.rtpc_stem_gains[target_node as usize] = value.clamp(0.0, 2.0);
+                            let level = &mut self.macro_levels[target_node as usize];
+                            let value = value.clamp(0.0, 2.0);
+                            if begun {
+                                level.turn_to(
+                                    value,
+                                    (ramp_frames as f64 / rate_mult).round() as u32,
+                                );
+                            } else {
+                                *level = Ramp::at_rest(value);
+                            }
                         }
                         _ => {}
                     }
                 }
-                for (idx, g) in stem_gains.iter_mut().enumerate() {
-                    *g = if idx < MAX_STEMS && self.controls.is_stem_muted(idx) {
-                        0.0
-                    } else {
-                        let ctrl_g = self.controls.stem_gain(idx).clamp(0.0, 2.0);
-                        let duck_w = self.controls.stem_duck_weight(idx).clamp(0.0, 1.0);
-                        let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
-                        ctrl_g * self.rtpc_stem_gains[idx] * duck
-                    };
-                }
+                levels = StemLevels::new(&self.stem_levels, &self.macro_levels);
                 type VoiceMeta<'a> = (Option<&'a [Arc<AudioClip>]>, f32, f32);
                 let mut voice_meta: [VoiceMeta<'_>; MAX_INTERACTIVE_VOICES] =
                     [(None, 0.0, 0.0); MAX_INTERACTIVE_VOICES];
@@ -2601,7 +2732,7 @@ impl MinstrelProcess {
                                 if let Some(bus) = stem_buses.get_mut(s_idx)
                                     && i * 2 + 1 < bus.len()
                                 {
-                                    let g = env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                                    let g = env * levels.at(s_idx, i);
                                     let (sl, sr) = s_clip.sample_stereo_cubic(rel_pos, false);
                                     bus[i * 2] += sl * g;
                                     bus[i * 2 + 1] += sr * g;
@@ -2610,7 +2741,7 @@ impl MinstrelProcess {
                         } else if let Some(bus0) = stem_buses.first_mut()
                             && i * 2 + 1 < bus0.len()
                         {
-                            let g = env * stem_gains[0];
+                            let g = env * levels.at(0, i);
                             let (sl, sr) = v.clip.sample_stereo_cubic(rel_pos, false);
                             bus0[i * 2] += sl * g;
                             bus0[i * 2 + 1] += sr * g;
@@ -2636,8 +2767,14 @@ impl MinstrelProcess {
                 // Single-bus fallback (`Linear`, `Arrangement`, `Song`): render stereo directly into `stem_buses[0]`.
                 let cap = frames.saturating_mul(2);
                 if stem_buses[0].len() >= cap {
+                    self.begun = begun;
                     self.render_interleaved(frames, 2, &mut stem_buses[0][..cap]);
                 }
+            }
+        }
+        if !one_bus {
+            for level in self.stem_levels.iter_mut().chain(&mut self.macro_levels) {
+                level.rendered(frames);
             }
         }
         for (s_idx, bus) in stem_buses.iter().enumerate().take(MAX_STEMS) {
@@ -2745,10 +2882,9 @@ impl MinstrelProcess {
             return false;
         }
 
-        let mut stem_gains = [0.0f32; MAX_STEMS];
-        for (idx, slot) in stem_gains.iter_mut().enumerate() {
-            *slot = self.effective_stem_gain(idx, 1.0);
-        }
+        self.turn_stems();
+        let begun = core::mem::replace(&mut self.begun, true);
+        let mut levels = StemLevels::new(&self.stem_levels, &self.macro_levels);
 
         let l = &mut self.scratch_l[..frames];
         let r = &mut self.scratch_r[..frames];
@@ -2777,7 +2913,6 @@ impl MinstrelProcess {
                 cursor,
                 frac_cursor,
             } => {
-                let sg = stem_gains[0];
                 if (clip.sample_rate == 0 || clip.sample_rate == host_rate) && unity_rate {
                     for i in 0..frames {
                         if *cursor >= clip.frames {
@@ -2788,8 +2923,9 @@ impl MinstrelProcess {
                             }
                         }
                         let (sl, sr) = clip.sample_stereo(*cursor);
-                        l[i] = sl * sg;
-                        r[i] = sr * sg;
+                        let level = levels.at(0, i);
+                        l[i] = sl * level;
+                        r[i] = sr * level;
                         *cursor += 1;
                     }
                     *frac_cursor = *cursor as f64;
@@ -2810,8 +2946,9 @@ impl MinstrelProcess {
                             }
                         }
                         let (sl, sr) = clip.sample_stereo_cubic(*frac_cursor, *looping);
-                        l[i] = sl * sg;
-                        r[i] = sr * sg;
+                        let level = levels.at(0, i);
+                        l[i] = sl * level;
+                        r[i] = sr * level;
                         *frac_cursor += step;
                     }
                     *cursor = (*frac_cursor as usize).min(clip.frames);
@@ -2841,14 +2978,9 @@ impl MinstrelProcess {
                         let mut sum_l = 0.0f32;
                         let mut sum_r = 0.0f32;
                         for (s_idx, stem) in stems.iter().enumerate() {
-                            let active = if any_solo {
-                                stem.control.is_solo()
-                            } else {
-                                !stem.control.is_muted()
-                            };
-                            if active {
-                                let g = stem.control.gain()
-                                    * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                            if !levels.silent(s_idx) {
+                                let g = levels.at(s_idx, i)
+                                    * level_past_the_last(s_idx, &stem.control, any_solo);
                                 let (sl, sr) = stem.clip.sample_stereo(*cursor);
                                 sum_l += sl * g;
                                 sum_r += sr * g;
@@ -2878,14 +3010,9 @@ impl MinstrelProcess {
                         let mut sum_l = 0.0f32;
                         let mut sum_r = 0.0f32;
                         for (s_idx, stem) in stems.iter().enumerate() {
-                            let active = if any_solo {
-                                stem.control.is_solo()
-                            } else {
-                                !stem.control.is_muted()
-                            };
-                            if active {
-                                let g = stem.control.gain()
-                                    * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                            if !levels.silent(s_idx) {
+                                let g = levels.at(s_idx, i)
+                                    * level_past_the_last(s_idx, &stem.control, any_solo);
                                 let sr = stem.clip.sample_rate.max(1) as f64;
                                 let src_pos = *frac_cursor * (sr / host_rate as f64);
                                 let (sl, sr_s) = stem.clip.sample_stereo_cubic(src_pos, *looping);
@@ -2908,6 +3035,7 @@ impl MinstrelProcess {
                 frame_cursor,
             } => {
                 // Drain lock-free RTPC macro updates into Wayfinder before advancing.
+                let ramp = (f64::from(level_ramp(host_rate)) * rate_mult).round() as u64;
                 let dirty = self.controls.macro_dirty_mask.swap(0, Ordering::AcqRel);
                 if dirty != 0 {
                     for (m_idx, bits) in
@@ -2916,7 +3044,7 @@ impl MinstrelProcess {
                         if (dirty & (1u32 << m_idx)) != 0 {
                             let val = f32::from_bits(bits.load(Ordering::Relaxed));
                             let _ =
-                                director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, 0);
+                                director.set_macro(MacroId(m_idx as u32), val, *frame_cursor, ramp);
                         }
                     }
                 }
@@ -2988,23 +3116,24 @@ impl MinstrelProcess {
                             target_node,
                             param_index: 0,
                             value,
+                            ramp_frames,
                             ..
                         } if (target_node as usize) < MAX_STEMS && value.is_finite() => {
-                            self.rtpc_stem_gains[target_node as usize] = value.clamp(0.0, 2.0);
+                            let level = &mut self.macro_levels[target_node as usize];
+                            let value = value.clamp(0.0, 2.0);
+                            if begun {
+                                level.turn_to(
+                                    value,
+                                    (ramp_frames as f64 / rate_mult).round() as u32,
+                                );
+                            } else {
+                                *level = Ramp::at_rest(value);
+                            }
                         }
                         _ => {}
                     }
                 }
-                for (idx, slot) in stem_gains.iter_mut().enumerate() {
-                    *slot = if idx < MAX_STEMS && self.controls.is_stem_muted(idx) {
-                        0.0
-                    } else {
-                        let ctrl_g = self.controls.stem_gain(idx).clamp(0.0, 2.0);
-                        let duck_w = self.controls.stem_duck_weight(idx).clamp(0.0, 1.0);
-                        let duck = 1.0 - duck_w * (1.0 - self.current_duck_lin);
-                        ctrl_g * self.rtpc_stem_gains[idx] * duck
-                    };
-                }
+                levels = StemLevels::new(&self.stem_levels, &self.macro_levels);
 
                 type VoiceMeta<'a> = (Option<&'a [Arc<AudioClip>]>, f32, f32);
                 let mut voice_meta: [VoiceMeta<'_>; MAX_INTERACTIVE_VOICES] =
@@ -3059,7 +3188,7 @@ impl MinstrelProcess {
                         if let Some(stems) = stems {
                             let rel_pos = v.source_offset as f64 + (vf - v.start_frame as f64);
                             for (s_idx, s_clip) in stems.iter().enumerate() {
-                                let g = env * stem_gains.get(s_idx).copied().unwrap_or(1.0);
+                                let g = env * levels.at(s_idx, i);
                                 let (sl, sr) = if unity_rate {
                                     s_clip.sample_stereo(rel_pos as usize)
                                 } else {
@@ -3069,7 +3198,7 @@ impl MinstrelProcess {
                                 sum_r += sr * g;
                             }
                         } else {
-                            let g = env * stem_gains[0];
+                            let g = env * levels.at(0, i);
                             let (sl, sr) = if unity_rate {
                                 let clip_pos = (v.source_offset + (f - v.start_frame)) as usize;
                                 v.clip.sample_stereo(clip_pos)
@@ -3174,7 +3303,7 @@ impl MinstrelProcess {
                             }
                             None => (!any_solo, 1.0),
                         };
-                        let g = g_base * stem_gains.get(r_idx).copied().unwrap_or(1.0);
+                        let g = g_base * levels.at(r_idx, i);
                         let native = unity_rate
                             && (r.clip.sample_rate == 0 || r.clip.sample_rate == host_rate);
                         if active_lane {
@@ -3214,14 +3343,18 @@ impl MinstrelProcess {
                         r,
                     );
                 }
-                let sg = stem_gains[0];
-                if (sg - 1.0).abs() > 1e-6 {
+                if !levels.rest || (levels.at(0, 0) - 1.0).abs() > 1e-6 {
                     for i in 0..frames {
-                        l[i] *= sg;
-                        r[i] *= sg;
+                        let level = levels.at(0, i);
+                        l[i] *= level;
+                        r[i] *= level;
                     }
                 }
             }
+        }
+
+        for level in self.stem_levels.iter_mut().chain(&mut self.macro_levels) {
+            level.rendered(frames);
         }
 
         // Apply clickless resume fade-in ramp (bit-exact no-op when `pause_env == 1.0`).
