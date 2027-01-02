@@ -65,6 +65,8 @@ class MinstrelProcessor extends AudioWorkletProcessor {
         type: 'meters',
         peak: this.wasm.meter_peak(),
         rms: this.wasm.meter_rms(),
+        theme: this.wasm.current_theme(),
+        pending: this.wasm.pending_theme(),
       });
       this.framesSinceMeter = 0;
     }

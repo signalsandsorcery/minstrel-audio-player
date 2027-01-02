@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { mustAsk, steer } from './steer.mjs';
 
 const here = path => new URL(path, import.meta.url);
 const wasm = readFileSync(
@@ -46,8 +47,11 @@ function player() {
   });
   const processor = new Processor({ processorOptions: { wasm } });
   const visited = [];
+  let meters;
   return {
     visited,
+    /** The last message about the level and the scene. */
+    meters: () => meters,
     say: data => processor.port.onmessage({ data }),
     /** Plays `blocks` and gives back the answers that came, and the loudest sample. */
     play(blocks) {
@@ -59,7 +63,9 @@ function player() {
         const scene = engine.current_theme();
         if (visited.at(-1) !== scene) visited.push(scene);
       }
-      const answers = sent.splice(0).filter(({ type }) => type === 'scene' || type === 'stay').map(data => ({ ...data }));
+      const told = sent.splice(0);
+      meters = told.findLast(({ type }) => type === 'meters') ?? meters;
+      const answers = told.filter(({ type }) => type === 'scene' || type === 'stay').map(data => ({ ...data }));
       return { answers, peak };
     },
     pending: () => engine.pending_theme(),
@@ -164,6 +170,30 @@ test('a request made in a pause waits, and is answered when the music goes on', 
   assert.deepEqual(page.play(4 * BAR), { answers: [], peak: 0 });
   page.say({ type: 'pause', paused: false });
   assert.deepEqual(page.play(1).answers, [scene(1, SCENE.queued, 1, 2)]);
+});
+
+test('a value steers the music, and a wish made during a transition is not lost', () => {
+  const page = player();
+  const choose = steer();
+  const TICK = 6; // blocks, about a tenth of a second
+  let refused = 0;
+  /** Says `value` until `done`, as the page does. */
+  const until = (value, done) => {
+    for (let i = 0; !done(); i++) {
+      assert.ok(i < 400, 'it does not come');
+      const wanted = choose(value, (TICK * FRAMES) / RATE) + 1;
+      if (page.meters() && mustAsk(wanted, page.meters())) page.say({ type: 'theme', id: wanted });
+      refused += page.play(TICK).answers.filter(({ code }) => code === SCENE.inTransition).length;
+    }
+  };
+  until(0.1, () => page.meters());
+  until(0.5, () => page.visited.at(-1) === 2);
+  // The transition to the second scene has just begun.
+  until(1, () => page.visited.at(-1) === 3);
+  assert.ok(refused > 0, 'a request was refused on the way');
+  // The game says nothing more.
+  until(undefined, () => page.visited.at(-1) === 1);
+  assert.deepEqual(page.visited, [1, 2, 3, 1]);
 });
 
 /** The exports alone, for a song from a file. */
