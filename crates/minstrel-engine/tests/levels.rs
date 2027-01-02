@@ -8,9 +8,14 @@ use std::sync::Arc;
 
 use minstrel_engine::song::{Ending, open_song};
 use minstrel_engine::{
-    AudioClip, MinstrelControls, MinstrelProcess, SegmentBank, StemControl, StemTrack,
+    ArrangementBank, AudioClip, MinstrelControls, MinstrelProcess, SegmentBank, StemControl,
+    StemTrack,
 };
 use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
+use procession::{
+    AudioId, AudioSource, Caps, Config, Lane, LaneId, LaneKind, Plan, Player as Timeliner,
+    PlayerCaps, Region, RegionId, Sequencer, Source, TestMap, Timeline, Window,
+};
 use wayfinder::{MacroId, MacroTarget, SyncRule, ThemeId, ThemeSpec, TransitionGraph};
 
 const RATE: u32 = 48_000;
@@ -39,6 +44,8 @@ enum Song {
     Finished,
     /// Two stems with a control each.
     Tracks,
+    /// A timeline of two lanes with a control each.
+    Timeline,
     /// A scene of two stems, and a macro for the second of them.
     Scenes,
 }
@@ -47,6 +54,51 @@ impl Song {
     fn is_one_sound(self) -> bool {
         matches!(self, Self::Linear | Self::Finished)
     }
+}
+
+/// Lanes that play from a bar each to the end.
+fn timeline(
+    tracks: &[Arc<StemControl>],
+    from: &[i64],
+    controls: &Arc<MinstrelControls>,
+) -> MinstrelProcess {
+    const BAR: i64 = 4 * procession::PPQ;
+    let frames = u64::from(RATE) * SECONDS as u64;
+    let mut bank = ArrangementBank::default();
+    let mut song = Timeline::default();
+    for (number, (control, bar)) in tracks.iter().zip(from).enumerate() {
+        let number = number as u32 + 1;
+        let id = AudioId(number);
+        let source = Source::Audio {
+            id,
+            window: Window::at(0),
+        };
+        let region = Region::new(RegionId(number), bar * BAR, (2 - bar) * BAR, source);
+        let lane = Lane::new(LaneId(number), LaneKind::Audio).with_region(region);
+        song.lanes.push(lane);
+        song.sources.push(AudioSource {
+            id,
+            frames,
+            sample_rate: RATE,
+        });
+        bank.insert_region(RegionId(number), still());
+        bank.insert_lane(LaneId(number), Arc::clone(control));
+    }
+    let config = Config::defaults(RATE, 512, Caps::fitting(&song));
+    let mut sequencer = Sequencer::new(config, Arc::new(TestMap::new(RATE, 120_000))).unwrap();
+    sequencer.set_timeline(&song, 0).unwrap();
+    sequencer.play(0).unwrap();
+    let mut player = Timeliner::new(PlayerCaps {
+        queued_events: 256,
+        held_notes: 16,
+        lanes: 4,
+    });
+    let mut plan = Plan::with_capacity(256);
+    while !sequencer.compile(frames, &mut plan).unwrap().complete {}
+    for &event in plan.events() {
+        player.push(event).unwrap();
+    }
+    MinstrelProcess::new_arrangement(player, bank, Arc::clone(controls))
 }
 
 fn player(song: Song) -> Player {
@@ -67,6 +119,7 @@ fn player(song: Song) -> Player {
             });
             MinstrelProcess::new_multistem(stems.collect(), true, Arc::clone(&controls))
         }
+        Song::Timeline => timeline(&tracks, &[0, 0], &controls),
         Song::Scenes => {
             let scene = ThemeSpec {
                 id: ThemeId(1),
@@ -135,37 +188,55 @@ type Change = fn(&Player);
 const CHANGES: &[(&str, &[Song], Change, f32)] = &[
     (
         "gain to nothing",
-        &[Song::Linear, Song::Finished, Song::Tracks, Song::Scenes],
+        &[
+            Song::Linear,
+            Song::Finished,
+            Song::Tracks,
+            Song::Timeline,
+            Song::Scenes,
+        ],
         |p| p.controls.set_stem_gain(0, 0.0),
         0.5,
     ),
     (
         "gain to a third",
-        &[Song::Linear, Song::Finished, Song::Tracks, Song::Scenes],
+        &[
+            Song::Linear,
+            Song::Finished,
+            Song::Tracks,
+            Song::Timeline,
+            Song::Scenes,
+        ],
         |p| p.controls.set_stem_gain(0, 1.0 / 3.0),
         2.0 / 3.0,
     ),
     (
         "mute",
-        &[Song::Linear, Song::Finished, Song::Tracks, Song::Scenes],
+        &[
+            Song::Linear,
+            Song::Finished,
+            Song::Tracks,
+            Song::Timeline,
+            Song::Scenes,
+        ],
         |p| p.controls.set_stem_muted(0, true),
         0.5,
     ),
     (
         "a track's own gain",
-        &[Song::Tracks],
+        &[Song::Tracks, Song::Timeline],
         |p| p.tracks[1].set_gain(0.0),
         0.5,
     ),
     (
         "a track's own mute",
-        &[Song::Tracks],
+        &[Song::Tracks, Song::Timeline],
         |p| p.tracks[1].set_mute(true),
         0.5,
     ),
     (
         "a track's solo",
-        &[Song::Tracks],
+        &[Song::Tracks, Song::Timeline],
         |p| p.tracks[0].set_solo(true),
         0.5,
     ),
@@ -257,11 +328,21 @@ fn the_size_of_the_blocks_changes_no_sample() {
 #[test]
 fn what_is_set_before_the_first_sound_holds_from_the_first_sound() {
     for buses in [false, true] {
-        for song in [Song::Linear, Song::Finished, Song::Tracks, Song::Scenes] {
+        for song in [
+            Song::Linear,
+            Song::Finished,
+            Song::Tracks,
+            Song::Timeline,
+            Song::Scenes,
+        ] {
             let mut player = player(song);
             player.controls.set_stem_muted(0, true);
             player.controls.set_macro(MacroId(0), 0.0);
-            let left = if song == Song::Tracks { STILL } else { 0.0 };
+            let left = if matches!(song, Song::Tracks | Song::Timeline) {
+                STILL
+            } else {
+                0.0
+            };
             let heard = play(&mut player, 9_600, 480, buses);
             let most = heard.iter().fold(0.0f32, |most, one| most.max(one.abs()));
             assert!(
@@ -270,4 +351,28 @@ fn what_is_set_before_the_first_sound_holds_from_the_first_sound() {
             );
         }
     }
+}
+
+#[test]
+fn a_stem_of_a_timeline_is_a_lane_and_not_what_happens_to_play_first() {
+    let controls = Arc::new(MinstrelControls::default());
+    let tracks: Vec<_> = (0..2).map(|_| Arc::new(StemControl::default())).collect();
+    // The second lane begins first.
+    let mut player = Player {
+        process: timeline(&tracks, &[1, 0], &controls),
+        controls,
+        tracks,
+    };
+    player.controls.set_stem_gain(1, 0.5);
+    let heard = play(&mut player, 150_000, 128, false);
+    assert!(
+        (heard[48_000] - 0.5 * STILL).abs() < 1e-5,
+        "{}",
+        heard[48_000]
+    );
+    assert!(
+        (heard[140_000] - 1.5 * STILL).abs() < 1e-5,
+        "{}",
+        heard[140_000]
+    );
 }
